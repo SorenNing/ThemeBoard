@@ -36,8 +36,6 @@ static NSHashTable *gCaches;   // 缓存对象弱引用；批次快照持有存�
 static NSLock *gLock;
 
 static NSUInteger gServe;
-static __thread BOOL gTBSettingsNativeIcon;
-static UIImage *TBThemedIconLike(UIImage *orig, NSString *bid);
 
 #import "TBRenderState.h"
 
@@ -69,7 +67,6 @@ static BOOL TBHasMethod(Class cls, NSString *selName) {
 static BOOL TBUIKitIconEnabled(void);
 static id TBPref(NSString *key);  // 文件日志开关在 TBLog 前使用
 static NSString *TBBIDFromISIcon(id icon);
-static NSString *TBSettingsISBundleID(id icon);
 static NSString *TBProcName(void) {
     static NSString *name = nil;
     if (!name) name = [[NSProcessInfo processInfo] processName] ?: @"?";
@@ -376,7 +373,6 @@ static UIImage *TBMatchSystemGeometry(UIImage *img, UIImage *sys) {
 /// 主题里是否有同名资源（表盘/指针/文件夹底等）
 static UIImage *TBResourceImage(NSString *name) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon) return nil;
     if (!name.length || TBSafeMode() || !TBEnabled()) return nil;
 
     // 同一主题同一素材只解码一次（原来每次取图都重新读盘 + 解码 PNG）
@@ -1465,17 +1461,23 @@ static UIImage *TBFitCached(UIImage *img, TBInfo info, NSString *bid) {
     //   这里统一带上主题最安全 —— 60x60 这类同尺寸键在换主题后必须重画。）
     NSString *k = [NSString stringWithFormat:@"%@|%@|%.0fx%.0f|%.1f", TBActiveTheme() ?: @"",
                    bid, info.size.width, info.size.height, info.scale];
-    if (!gFitCache) { [gLock lock]; if (!gFitCache) gFitCache = [NSMutableDictionary dictionary]; [gLock unlock]; }
-    UIImage *c = gFitCache[k];
-    if (c) return c;
+    {
+        TB_RENDER_CACHE_LOCK();
+        if (!gFitCache) gFitCache = [NSMutableDictionary dictionary];
+        UIImage *c = gFitCache[k];
+        if (c) return c;
+    }
     UIImage *out = TBFitImage(img, info);
-    if (out) gFitCache[k] = out;
+    if (out) {
+        TB_RENDER_CACHE_LOCK();
+        if (!gFitCache) gFitCache = [NSMutableDictionary dictionary];
+        gFitCache[k] = out;
+    }
     return out;
 }
 
 static UIImage *TBImageForBundle(NSString *bid) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon) return nil;
     // 日历由 SBCalendarIconImageProvider 专用链处理，禁止通用图标缓存提前返回旧自绘图。
     if ([bid isEqualToString:@"com.apple.mobilecal"]) return nil;
     if (!bid.length || !TBEnabled()) return nil;
@@ -1522,21 +1524,19 @@ static UIImage *TBImageForBundle(NSString *bid) {
     if (cached) return cached;
 
     UIImage *img = [[UIImage alloc] initWithContentsOfFile:path];   // 不用被 hook 的类方法
-    CGFloat inkPct = 0, opPct = 0;
-    BOOL looksDrawn = TBImageDateAreaMetrics(img, &inkPct, &opPct);
-    BOOL forceNoDate = NO;
-    id ndv = TBPref(@"NoCalendarDate");
-    if (ndv) forceNoDate = [ndv boolValue];
-    BOOL calDynamic = cameFromMaterial || !looksDrawn;
-    if (forceNoDate) calDynamic = NO;
-    if (isCalendar && img) {
+    if (img && isCalendar) {
+        CGFloat inkPct = 0, opPct = 0;
+        BOOL looksDrawn = TBImageDateAreaMetrics(img, &inkPct, &opPct);
+        BOOL forceNoDate = NO;
+        id ndv = TBPref(@"NoCalendarDate");
+        if (ndv) forceNoDate = [ndv boolValue];
+        BOOL calDynamic = cameFromMaterial || !looksDrawn;
+        if (forceNoDate) calDynamic = NO;
         TBLogOnce([@"caljudge|" stringByAppendingFormat:@"%@|%d", bid, (int)looksDrawn],
                   @"日历判定：墨 %.1f%% / 不透明 %.1f%% → %@%@",
                   inkPct, opPct,
                   (calDynamic ? @"自己写日期" : @"用主题图标原样"),
                   (forceNoDate ? @"（设置里强制不叠加）" : @""));
-    }
-    if (img && isCalendar) {
         if (!calDynamic) {
             // 主题图标自己已经画了日期/星期 → 直接用，不叠加（否则会重影）
             TBLogOnce(@"calc|static", @"日历：主题图标已自带日期，跳过叠加");
@@ -1555,19 +1555,15 @@ static UIImage *TBImageForBundle(NSString *bid) {
         }
     }
     if (img) {
-        // 日历/时钟带实时内容，不能进缓存，否则日期和指针会冻住
-        BOOL dynamic = [bid isEqualToString:@"com.apple.mobilecal"] ||
-                       [bid isEqualToString:@"com.apple.mobiletimer"];
-        if (dynamic) {
-            static int logged = 0;
-            if (logged < 20) { logged++; TBLog(@"dynamic %@", bid); }
+        // 时钟此处只返回静态表盘底图（指针由 SBHClockApplicationIconImageView 独立绘制），
+        // 可以且必须进 gImageCache，避免进入/退出时钟 App 时每帧重复读盘解码与重绘 1024 图。
+        if ([bid isEqualToString:@"com.apple.mobiletimer"]) {
             img = TBDynamicIcon(img, bid);
-        img = TBIconRoundedImage(img);
+            img = TBIconRoundedImage(img);
         }
-        // 按系统遮罩形状裁一刀（= SnowBoard 的 roundedRectImage:withCrop:YES 那一步）
         // 最后一道：按形状裁 + 叠 AnemoneEffects（阴影在下、叠加层在上），一次性出最终图
         img = TBIconFinalImage(img);            // 交给系统前按形状裁 + 叠特效（SB 同款）
-        if (!dynamic) [gImageCache setObject:img forKey:bid];
+        if (!isCalendar) [gImageCache setObject:img forKey:cacheKey];
     }
     return img;
 }
@@ -1608,343 +1604,6 @@ static NSString *TBBIDFromIcon(id icon) {
     //   除非未来做真机运行时 dump 并找到安全插入点，否则不再尝试。
 
 static void TBRefreshVisibleTablesLight(NSString *why);
-static void TBRefreshSettingsIconsBatch(NSString *why);
-
-// ---- Settings App row icons: synchronous PSTableCell source ----
-static __thread BOOL gTBPSGetterDepth;
-static __thread BOOL gTBPSSetterDepth;
-static const void *kTBPSBidKey=&kTBPSBidKey;
-static const void *kTBPSOriginalKey=&kTBPSOriginalKey;
-static const void *kTBPSAppliedKey=&kTBPSAppliedKey;
-static const void *kTBPSStateKey=&kTBPSStateKey;
-static IMP o_tbPSGetIcon, o_tbPSGetLazyIcon, o_tbPSGetIconFromServices;
-static IMP o_tbPSSetIcon, o_tbPSPrepareForReuse;
-
-static NSString *TBBidFromAnySpecifier(id spec) {
-    if (!spec) return nil;
-    @try {
-        for (NSString *key in @[@"identifier", @"bundleIdentifier"]) {
-            SEL selector=NSSelectorFromString(key);
-            if (![spec respondsToSelector:selector]) continue;
-            id value=((id(*)(id,SEL))objc_msgSend)(spec,selector);
-            if ([value isKindOfClass:[NSString class]] && [(NSString *)value containsString:@"."]) return value;
-        }
-        SEL property=NSSelectorFromString(@"propertyForKey:");
-        if ([spec respondsToSelector:property]) {
-            for (NSString *key in @[@"bundleID",@"applicationBundleIdentifier",@"id"]) {
-                id value=((id(*)(id,SEL,id))objc_msgSend)(spec,property,key);
-                if ([value isKindOfClass:[NSString class]] && [(NSString *)value containsString:@"."]) return value;
-            }
-        }
-    } @catch (NSException *exception) {}
-    return nil;
-}
-
-static void TBPSClearCellState(id cell) {
-    objc_setAssociatedObject(cell,kTBPSBidKey,nil,OBJC_ASSOCIATION_COPY_NONATOMIC);
-    objc_setAssociatedObject(cell,kTBPSOriginalKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(cell,kTBPSAppliedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(cell,kTBPSStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-static NSString *TBPSCellBundleID(id cell) {
-    // A permission row's specifier identifies its owner, not its glyph.
-    // Only an actual active lazy App-icon source may enter this path.
-    Ivar activeIvar=class_getInstanceVariable([cell class], "_lazyIcon");
-    Ivar appIvar=class_getInstanceVariable([cell class], "_lazyIconAppID");
-    if (!activeIvar || !appIvar) return nil;
-    const char *activeType=ivar_getTypeEncoding(activeIvar);
-    const char *appType=ivar_getTypeEncoding(appIvar);
-    ptrdiff_t activeOffset=ivar_getOffset(activeIvar);
-    if (!activeType || (activeType[0]!='B' && activeType[0]!='c') ||
-        !appType || appType[0]!='@' || activeOffset<0 ||
-        (size_t)activeOffset>=class_getInstanceSize([cell class])) return nil;
-    unsigned char active=0;
-    memcpy(&active,((const unsigned char *)(__bridge const void *)cell)+activeOffset,sizeof(active));
-    if (!active) return nil;
-    id value=object_getIvar(cell,appIvar);
-    return [value isKindOfClass:[NSString class]] && [(NSString *)value containsString:@"."] ? value : nil;
-}
-
-static UIImage *TBPSThemedImage(id cell,UIImage *candidate) {
-    TB_RENDER_SCOPE();
-    if (![candidate isKindOfClass:[UIImage class]]) return candidate;
-    NSString *bid=TBPSCellBundleID(cell);
-    if (!bid.length) { TBPSClearCellState(cell); return candidate; }
-    NSString *oldBid=objc_getAssociatedObject(cell,kTBPSBidKey);
-    UIImage *original=objc_getAssociatedObject(cell,kTBPSOriginalKey);
-    UIImage *applied=objc_getAssociatedObject(cell,kTBPSAppliedKey);
-    if (![oldBid isEqualToString:bid]) {
-        // A recycled cell must not use the previous App's source image.
-        BOOL stale=(candidate==applied);
-        TBPSClearCellState(cell);
-        objc_setAssociatedObject(cell,kTBPSBidKey,bid,OBJC_ASSOCIATION_COPY_NONATOMIC);
-        original=nil; applied=nil;
-        if (stale) return nil;
-    }
-    if (candidate==applied && original) candidate=original;
-    else if (candidate!=original) {
-        original=candidate;
-        applied=nil;
-        objc_setAssociatedObject(cell,kTBPSOriginalKey,original,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(cell,kTBPSAppliedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(cell,kTBPSStateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (!TBEnabled() || TBSafeMode() || !TBUIKitIconEnabled()) return candidate;
-    NSNumber *generation=objc_getAssociatedObject(cell,kTBPSStateKey);
-    NSUInteger currentGeneration=TBCurrentRenderState()->generation;
-    if (applied && generation && generation.unsignedLongLongValue==currentGeneration) return applied;
-    CGSize size=candidate.size;
-    if (size.width<8 || size.height<8) {
-        @try {
-            SEL selector=NSSelectorFromString(@"iconImageView");
-            id view=[cell respondsToSelector:selector] ? ((id(*)(id,SEL))objc_msgSend)(cell,selector) : nil;
-            if ([view isKindOfClass:[UIImageView class]]) size=((UIImageView *)view).bounds.size;
-        } @catch (NSException *exception) {}
-    }
-    if (size.width<8 || size.height<8) return candidate;
-    // TBImageForBundle already applies shape/effects: do not process it twice.
-    UIImage *image=TBImageForBundle(bid);
-    if (!image) image=TBGlobalEffectImage(candidate,bid);
-    if (![image isKindOfClass:[UIImage class]] || image==candidate) return candidate;
-    TBInfo info={size,candidate.scale>0.5 ? candidate.scale : [UIScreen mainScreen].scale,0};
-    image=TBFitCached(image,info,[@"settings|" stringByAppendingString:bid]);
-    if (!image) return candidate;
-    objc_setAssociatedObject(cell,kTBPSAppliedKey,image,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(cell,kTBPSStateKey,@(currentGeneration),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return image;
-}
-
-static id TBPSReadIcon(id cell,SEL selector,IMP original) {
-    if (!original) return nil;
-    id (*callOriginal)(id,SEL)=(id(*)(id,SEL))original;
-    if (gTBPSGetterDepth) return callOriginal(cell,selector);
-    BOOL previous=gTBPSGetterDepth, nativePrevious=gTBSettingsNativeIcon;
-    gTBPSGetterDepth=YES;
-    id native=nil;
-    @try {
-        // Fetch the native image before the caller stores it in PSTableCell.
-        gTBSettingsNativeIcon=YES;
-        native=callOriginal(cell,selector);
-    } @finally {
-        gTBSettingsNativeIcon=nativePrevious;
-        gTBPSGetterDepth=previous;
-    }
-    return TBPSThemedImage(cell,native);
-}
-static id tb_psGetIcon(id self,SEL selector) { return TBPSReadIcon(self,selector,o_tbPSGetIcon); }
-static id tb_psGetLazyIcon(id self,SEL selector) { return TBPSReadIcon(self,selector,o_tbPSGetLazyIcon); }
-static id tb_psGetIconFromServices(id self,SEL selector) { return TBPSReadIcon(self,selector,o_tbPSGetIconFromServices); }
-
-static void tb_psSetIcon(id self,SEL selector,id image) {
-    if (!o_tbPSSetIcon) return;
-    void (*callOriginal)(id,SEL,id)=(void(*)(id,SEL,id))o_tbPSSetIcon;
-    if (gTBPSGetterDepth || gTBPSSetterDepth) { callOriginal(self,selector,image); return; }
-    BOOL previous=gTBPSSetterDepth;
-    gTBPSSetterDepth=YES;
-    @try { callOriginal(self,selector,TBPSThemedImage(self,image)); }
-    @finally { gTBPSSetterDepth=previous; }
-}
-static void tb_psPrepareForReuse(id self,SEL selector) {
-    BOOL previous=gTBPSGetterDepth, nativePrevious=gTBSettingsNativeIcon;
-    gTBPSGetterDepth=YES; gTBSettingsNativeIcon=YES;
-    @try { if (o_tbPSPrepareForReuse) ((void(*)(id,SEL))o_tbPSPrepareForReuse)(self,selector); }
-    @finally {
-        TBPSClearCellState(self);
-        gTBPSGetterDepth=previous; gTBSettingsNativeIcon=nativePrevious;
-    }
-}
-
-static const char *TBPSUnqualifiedType(const char *type) {
-    if (!type) return "";
-    while (*type && strchr("rnNoORV",*type)) type++;
-    return type;
-}
-static BOOL TBPSMethodMatches(Method method,const char *types) {
-    if (!method || !types || method_getNumberOfArguments(method)!=strlen(types)-1) return NO;
-    char *type=method_copyReturnType(method);
-    BOOL matches=(*TBPSUnqualifiedType(type)==types[0]); free(type);
-    for (unsigned int i=0;matches && i<strlen(types)-1;i++) {
-        type=method_copyArgumentType(method,i);
-        char actual=*TBPSUnqualifiedType(type), expected=types[i+1];
-        matches=((actual=='c'||actual=='B')&&(expected=='c'||expected=='B')) || actual==expected;
-        free(type);
-    }
-    return matches;
-}
-static BOOL TBPSInstallMethod(Class cls,SEL selector,IMP replacement,IMP *original,const char *types) {
-    if (!cls || !original || !replacement) return NO;
-    if (*original) return YES;
-    Method method=class_getInstanceMethod(cls,selector);
-    if (!TBPSMethodMatches(method,types)) return NO;
-    IMP previous=method_getImplementation(method);
-    if (!previous || previous==replacement) return NO;
-    *original=previous;
-    if (class_addMethod(cls,selector,replacement,method_getTypeEncoding(method))) return YES;
-    unsigned int count=0; Method *methods=class_copyMethodList(cls,&count); Method local=NULL;
-    for (unsigned int i=0;i<count;i++)
-        if (sel_isEqual(method_getName(methods[i]),selector)) { local=methods[i]; break; }
-    free(methods);
-    if (!local || method_getImplementation(local)!=previous) { *original=NULL; return NO; }
-    method_setImplementation(local,replacement);
-    return YES;
-}
-
-static NSDictionary *gNameToBID;
-
-static void TBBuildNameMap(void) {
-    TB_RENDER_SCOPE();
-    // ★ 0.16.3：直接【按主题索引里的 bundleID】建「显示名→bundleID」表 —— 只查主题覆盖的 App，
-    //   既覆盖了系统 App（邮件/日历…allApplications 里常常没有），又快（百来条）。
-    static BOOL building = NO;
-    if (gNameToBID || building) return;
-    building = YES;
-    NSArray *bids = nil;
-    [gLock lock];
-    TBLoadIndex();
-    bids = gIndex ? [gIndex allKeys] : nil;
-    [gLock unlock];
-    NSArray *snapshot = [bids copy];
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSMutableDictionary *m = [NSMutableDictionary dictionary];
-        Class proxyCls = NSClassFromString(@"LSApplicationProxy");
-        SEL selProxy = NSSelectorFromString(@"applicationProxyForIdentifier:");
-        for (NSString *bid in snapshot) {
-            @try {
-                NSString *nm = nil;
-                if (proxyCls && [proxyCls respondsToSelector:selProxy]) {
-                    id proxy = ((id (*)(id, SEL, id))objc_msgSend)(proxyCls, selProxy, bid);
-                    if (proxy) {
-                        for (NSString *s2 in @[ @"localizedName", @"itemName" ]) {
-                            if (![proxy respondsToSelector:NSSelectorFromString(s2)]) continue;
-                            id v = ((id (*)(id, SEL))objc_msgSend)(proxy, NSSelectorFromString(s2));
-                            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) { nm = v; break; }
-                        }
-                    }
-                }
-                if (nm.length) m[nm] = bid;
-            } @catch (NSException *e) {}
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            gNameToBID = [m copy];
-            building = NO;
-            TBLog(@"设置页图标：按主题索引建映射表 %lu 条", (unsigned long)m.count);
-        });
-    });
-}
-
-static NSMutableDictionary *gTitleImg;      // 行标题 → 已缩放的图（NSNull 表示无主题）
-static const void *kTBDoneKey = &kTBDoneKey; // cell 上打标记，一行只处理一次
-
-/// 取 cell 的标题文字（先 textLabel，再浅层搜第一个 UILabel，最多 15 个节点）
-static NSString *TBCellTitleText(id cell) {
-    @try {
-        if ([cell respondsToSelector:@selector(textLabel)]) {
-            UILabel *l = ((UILabel * (*)(id, SEL))objc_msgSend)(cell, @selector(textLabel));
-            if ([l isKindOfClass:[UILabel class]] && l.text.length) return l.text;
-        }
-    } @catch (NSException *e) {}
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:cell];
-    NSInteger n = 0;
-    while (stack.count && n < 15) {
-        UIView *v = stack.firstObject; [stack removeObjectAtIndex:0]; n++;
-        if ([v isKindOfClass:[UILabel class]] && ((UILabel *)v).text.length) return ((UILabel *)v).text;
-        [stack addObjectsFromArray:[v.subviews copy]];
-    }
-    return nil;
-}
-
-/// 批量替换：只扫描"屏幕上可见的表格行"，按行标题换成主题图标。
-/// 不进 setImage: 热路径，所以滚动时零开销。
-static void TBApplyIconToCellByTitle(UITableViewCell *cell) {
-    @try {
-        if (!cell) return;
-        // 1.51：只更新已有的主图标，不把编辑 +/-、附件或其他子图像当成 App 图标。
-        UIImageView *rowImageView = cell.imageView;
-        if (![rowImageView isKindOfClass:[UIImageView class]] ||
-            ![rowImageView.image isKindOfClass:[UIImage class]] ||
-            ![rowImageView isDescendantOfView:cell] || rowImageView.hidden || rowImageView.alpha <= 0) return;
-        CGSize rowSize = rowImageView.bounds.size;
-        if (rowSize.width < 8 || rowSize.width > 64 || fabs(rowSize.width - rowSize.height) > 4) return;
-        NSString *title = TBCellTitleText(cell);
-        if (!title.length) return;
-        if (!gNameToBID) { TBBuildNameMap(); return; }
-        if (!gTitleImg) gTitleImg = [NSMutableDictionary dictionary];
-        id cached = gTitleImg[title];
-        UIImage *sized = nil;
-        if ([cached isKindOfClass:[UIImage class]]) sized = cached;
-        else if (cached) return;
-        else {
-            NSString *bid = gNameToBID[title];
-            UIImage *theme = bid.length ? TBImageForBundle(bid) : nil;
-            if (![theme isKindOfClass:[UIImage class]]) { gTitleImg[title] = [NSNull null]; return; }
-            CGSize sz = CGSizeMake(29, 29);
-            if (rowImageView.bounds.size.width > 8) sz = rowImageView.bounds.size;
-            TBInfo info = { sz, [UIScreen mainScreen].scale, 0 };
-            sized = TBFitCached(theme, info, bid) ?: theme;
-            gTitleImg[title] = sized ?: (id)[NSNull null];
-            TBLogOnce([@"ivrow|" stringByAppendingString:bid], @"设置页图标(批量)：%@（行「%@」）已替换", bid, title);
-        }
-        if (![sized isKindOfClass:[UIImage class]]) return;
-        if (rowImageView.image != sized) {
-            rowImageView.image = sized;
-            rowImageView.contentMode = UIViewContentModeScaleAspectFit;
-        }
-    } @catch (NSException *e) {}
-}
-
-static void (*o_prepareReuse)(id, SEL);
-static void tb_prepareReuse(id self, SEL _cmd) {
-    if (o_prepareReuse) o_prepareReuse(self, _cmd);
-    // 0.16.8：cell 复用会把图换回系统图 → 复用后立刻按标题再贴一次（很轻：字典查表）
-    @try {
-        if ([[NSProcessInfo processInfo].processName isEqualToString:@"Preferences"]) {
-            if ([self isKindOfClass:[UITableViewCell class]]) {
-                dispatch_async(dispatch_get_main_queue(), ^{ TBApplyIconToCellByTitle((UITableViewCell *)self); });
-            }
-        }
-    } @catch (NSException *e) {}
-}
-
-static void TBRefreshSettingsIconsBatch(NSString *why) {
-    TB_RENDER_SCOPE();
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            NSMutableArray<UIView *> *stack = [NSMutableArray array];
-            // 0.16.9：只从 keyWindow 起扫、节点上限降到 120（原来扫所有窗口 400 节点，每 1.2s 跑一次有开销）
-            UIWindow *kw = nil;
-            @try { kw = [[UIApplication sharedApplication] keyWindow]; } @catch (NSException *e) {}
-            if (kw) [stack addObject:kw];
-            else for (UIView *w in [[UIApplication sharedApplication] windows]) [stack addObject:w];
-            NSInteger n = 0, rows = 0;
-            // 0.16.10：滚动中不扫（用户实测设置滑动时不时卡 —— 就是这个定时扫描正好落在滚动里）
-            BOOL scrolling = NO;
-            for (UIView *w in [UIApplication sharedApplication].windows) {
-                if ([w isKindOfClass:[UIScrollView class]] &&
-                    (((UIScrollView *)w).isDragging || ((UIScrollView *)w).isDecelerating)) { scrolling = YES; break; }
-                for (UIView *sub in w.subviews) {
-                    if ([sub isKindOfClass:[UIScrollView class]] &&
-                        (((UIScrollView *)sub).isDragging || ((UIScrollView *)sub).isDecelerating)) { scrolling = YES; break; }
-                }
-                if (scrolling) break;
-            }
-            if (scrolling) return;
-            while (stack.count && n < 80) {
-                UIView *v = stack.firstObject; [stack removeObjectAtIndex:0]; n++;
-                if ([v isKindOfClass:[UITableView class]]) {
-                    UITableView *tv = (UITableView *)v;
-                    for (NSIndexPath *ip in [tv indexPathsForVisibleRows]) {
-                        UITableViewCell *c = [tv cellForRowAtIndexPath:ip];
-                        if (c) { TBApplyIconToCellByTitle(c); rows++; }
-                    }
-                }
-                [stack addObjectsFromArray:[v.subviews copy]];
-            }
-            if (rows) TBLog(@"设置页图标(批量 %@)：扫描 %ld 行", why ?: @"?", (long)rows);
-        } @catch (NSException *e) { }
-    });
-}
-
-
 // ---- 时钟供图（0.18.1 的四 hook 版）已整体移除：见 0.18.7 说明 ----
 
 // 通知中心：数据层和带头像通知的视图层替换。
@@ -2338,7 +1997,8 @@ static id tb_cacheImageForIcon(id self, SEL _cmd, id image, id icon) {
         NSString *bid = TBBIDFromIcon(icon);
         if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.in", icon, _cmd, image, nil, NSStringFromClass([self class]));
         if (bid.length && TBApplyIconForDesktop() && !TBSafeMode()) {
-            UIImage *mine = TBFitCached(TBImageForBundle(bid), TBInfoOfCache(self), bid) ?: TBImageForBundle(bid);
+            UIImage *base = TBImageForBundle(bid);
+            UIImage *mine = base ? (TBFitCached(base, TBInfoOfCache(self), bid) ?: base) : nil;
             if (mine) {
                 if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.theme", icon, _cmd, image, mine, @"system cache write");
                 TBLogOnce([@"cachewrite|" stringByAppendingString:bid], @"cachewrite %@", bid);
@@ -2376,7 +2036,8 @@ static id tb_cacheImageForIconApp(id self, SEL _cmd, id image, id icon, id appea
         NSString *bid = TBBIDFromIcon(icon);
         if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.in", icon, _cmd, image, nil, NSStringFromClass([self class]));
         if (bid.length && TBApplyIconForDesktop() && !TBSafeMode()) {
-            UIImage *mine = TBFitCached(TBImageForBundle(bid), TBInfoOfCache(self), bid) ?: TBImageForBundle(bid);
+            UIImage *base = TBImageForBundle(bid);
+            UIImage *mine = base ? (TBFitCached(base, TBInfoOfCache(self), bid) ?: base) : nil;
             if (mine) {
                 if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.theme", icon, _cmd, image, mine, @"system cache write");
                 TBLogOnce([@"cachewriteA|" stringByAppendingString:bid], @"cachewrite(appearance) %@", bid);
@@ -2401,7 +2062,7 @@ static BOOL TBGlobalEffectOn(void) {
 }
 static UIImage *TBGlobalEffectImage(UIImage *src, NSString *bid) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon || !src || !bid.length) return src;
+    if (!src || !bid.length) return src;
     if (!TBGlobalEffectOn() || TBSafeMode() || !TBEnabled()) return src;
     // 时钟/日历是动态合成图标，不套
     if ([bid isEqualToString:@"com.apple.mobiletimer"] ||
@@ -2411,33 +2072,29 @@ static UIImage *TBGlobalEffectImage(UIImage *src, NSString *bid) {
     if (!anyFx) return src;
     if (src.size.width < 16 || src.size.height < 16) return src;
     NSString *theme = TBActiveTheme() ?: @"";
-    // 缓存键带「主题 + 特效参数指纹」：参数没变就一直命中，不必每次刷新都重算所有图标
-    // （0.15.48 的日志里 TBReload 一晚上跑了 256 次，每次 gGlobalImgCache = nil，
-    //  于是几十个图标全部重新套形状+特效 → 主线程被拖死。现在只在参数真的变了才失效。）
-    // ★ 指纹必须覆盖【所有会改变出图的输入】：
-    //   - MaskCornerRadius 数值（滑块只改数值不改开关，旧指纹不含它 → 调圆角后全局效果的
-    //     图标一直吃旧形状，要换主题/重启才变）
-    //   - CustomMaskPath / 主题遮罩文件的修改时间（App 导入遮罩后 TBReload 会清 gMaskThemeImg，
-    //     但旧指纹让这里直接命中缓存 → 「已覆盖主题图标的遮罩」永远不更新）
     NSString *maskPath = nil;
     {
         id cmp = TBPref(@"CustomMaskPath");
         if ([cmp isKindOfClass:[NSString class]]) maskPath = cmp;
     }
-    NSString *maskSig = @"";
-    NSString *maskFile = maskPath.length ? maskPath : nil;
-    if (!maskFile) {
-        NSString *theme = TBActiveTheme() ?: @"";
-        if (theme.length) {
+    TBThemeRenderState *state = TBCurrentRenderState();
+    NSString *maskSig = state->globalMaskSig;
+    if (!state->globalMaskSigChecked) {
+        NSString *maskFile = maskPath.length ? maskPath : nil;
+        if (!maskFile && theme.length) {
             NSString *dir = TBThemeDir(theme);
             NSString *ib = dir.length ? TBResolveDirCI(dir, @"IconBundles") : nil;
             maskFile = ib.length ? TBFindFileCI(ib, @"Icon.png") : nil;
         }
-    }
-    if (maskFile.length) {
-        NSDictionary *at = [[NSFileManager defaultManager] attributesOfItemAtPath:maskFile error:NULL];
-        NSDate *mt = at[NSFileModificationDate];
-        maskSig = [NSString stringWithFormat:@"@%llu", mt ? (unsigned long long)[mt timeIntervalSince1970] : 0];
+        if (maskFile.length) {
+            NSDictionary *at = [[NSFileManager defaultManager] attributesOfItemAtPath:maskFile error:NULL];
+            NSDate *mt = at[NSFileModificationDate];
+            maskSig = [NSString stringWithFormat:@"@%llu", mt ? (unsigned long long)[mt timeIntervalSince1970] : 0];
+        } else {
+            maskSig = @"";
+        }
+        state->globalMaskSig = maskSig;
+        state->globalMaskSigChecked = YES;
     }
     NSString *fp = [NSString stringWithFormat:@"%@|%d%d%d%d|%.2f|%.2f|%@%@",
                     theme,
@@ -2686,6 +2343,7 @@ static LayoutFn o_iconViewLayout;
 static char kTBAppliedImageKey;
 static char kTBAppliedSourceKey;
 static char kTBOverrideImageKey;
+static char kTBOverrideIconKey;
 static char kTBCrossfadeProxyKey;
 static char kTBCrossfadeOwnerKey;
 static int gHealDepth = 0;
@@ -3102,10 +2760,16 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
         UIImage *img = TBThemedForIconObject(icon);
         SEL sSet = NSSelectorFromString(@"setOverrideImage:");
         if (img && icon && [self respondsToSelector:sSet]) {
+            NSValue *iconPtr = [NSValue valueWithPointer:(__bridge const void *)icon];
+            if (objc_getAssociatedObject(self, &kTBOverrideImageKey) == img &&
+                [objc_getAssociatedObject(self, &kTBOverrideIconKey) isEqual:iconPtr]) {
+                return;
+            }
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             ((void (*)(id, SEL, id))objc_msgSend)(self, sSet, img);
             objc_setAssociatedObject(self, &kTBOverrideImageKey, img, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBOverrideIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             SEL sApp = NSSelectorFromString(@"setOverrideIconImageAppearance:");
             if ([self respondsToSelector:sApp]) {
                 id light = ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"SBHIconImageAppearance"),
@@ -3396,6 +3060,7 @@ static NSInteger TBReapplyIconsLight(void) {
                 // 只清除本引擎设置过的覆盖图；系统或其他插件设置的覆盖不动。
                 if (!previous || ![v respondsToSelector:setOverride]) continue;
                 objc_setAssociatedObject(v, &kTBOverrideImageKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(v, &kTBOverrideIconKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 ((void (*)(id, SEL, id))objc_msgSend)(v, setOverride, nil);
                 // 布局时图像和浅色外观一起覆盖；撤销时必须一起交还系统。
                 SEL clearAppearance = NSSelectorFromString(@"setOverrideIconImageAppearance:");
@@ -3411,6 +3076,7 @@ static NSInteger TBReapplyIconsLight(void) {
             if ([v respondsToSelector:setOverride]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(v, setOverride, img);
                 objc_setAssociatedObject(v, &kTBOverrideImageKey, img, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(v, &kTBOverrideIconKey, [NSValue valueWithPointer:(__bridge const void *)icon], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
             static const char *inv[] = { "purgeCachedImages", "invalidateIconImageCache", "_invalidateIconImageCache", "reloadIconImage", "_reloadIconImage" };
             for (size_t i = 0; i < sizeof(inv)/sizeof(inv[0]); i++) {
@@ -3480,7 +3146,7 @@ typedef void (*TBIFSetLargestFn)(id, SEL, BOOL);
 /// 里 UIKit 可能没有加载，走 UIImage 会静默拿到 nil）
 static CGImageRef TBCGImageForBundle(NSString *bid) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon || !bid.length || !TBEnabled() || TBSafeMode()) return NULL;
+    if (!bid.length || !TBEnabled() || TBSafeMode()) return NULL;
     [gLock lock];
     TBLoadIndex();
     NSString *path = gIndex[bid];
@@ -3721,7 +3387,6 @@ static ISIconCGFn o_isiconCG, o_isiconCG2;
 
 static NSString *TBBIDFromISIcon(id icon) {
     if (!icon) return nil;
-    if ([TBProcName() isEqualToString:@"Preferences"]) return TBSettingsISBundleID(icon);
     for (NSString *k in @[@"bundleIdentifier", @"applicationBundleIdentifier"]) {
         @try {
             id v = [icon valueForKey:k];
@@ -3839,282 +3504,10 @@ static NSString *TBDynamicResourcePath(NSString *bid) {
     return nil;
 }
 
-// Settings root uses IconServices SwiftUI rather than PSTableCell for App rows.
-// Keep all additional work confined to Preferences and actual application icons.
-typedef id (*TBSettingsISSizeFn)(id, SEL, CGSize, double);
-typedef void (*TBSettingsISAsyncFn)(id, SEL, id, id);
-static IMP o_settingsISSize, o_settingsISAsync;
-
-// On iOS 17.2.1 ISIcon(Experimental)._identity prepares and fetches an image.
-// Calling it from an image hook recurses through ISConcreteIcon until stack overflow.
-// Use only an explicit, ABI-checked App-ID getter; never KVC/identity/resource here.
-static __thread BOOL gTBSettingsResolvingBID;
-static NSString *TBSettingsISBundleID(id icon) {
-    if (!icon || gTBSettingsNativeIcon || gTBSettingsResolvingBID) return nil;
-    BOOL previous=gTBSettingsResolvingBID;
-    gTBSettingsResolvingBID=YES;
-    @try {
-        for (const char **name=(const char *[]){"bundleIdentifier","applicationBundleIdentifier",NULL};*name;name++) {
-            SEL selector=sel_registerName(*name);
-            // ISIcon exposes the App identifier as an instance getter. Looking
-            // it up on the metaclass misses the method on iOS 17.2.1, so the
-            // previous code returned nil for every Settings icon and always
-            // fell back to the native image.
-            Method getter=class_getInstanceMethod([icon class],selector);
-            if (!TBPSMethodMatches(getter,"@@:")) continue;
-            @try {
-                id value=((id(*)(id,SEL))method_getImplementation(getter))(icon,selector);
-                if (TBBIDLooksUsable(value) && ![value hasPrefix:@"com.apple.graphic-icon."])
-                    return [value copy];
-            } @catch (NSException *exception) {}
-        }
-    } @finally { gTBSettingsResolvingBID=previous; }
-    return nil;
-}
-
-static UIImage *TBSettingsISImage(NSString *bid, CGSize size, double scale) {
-    TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon || !TBEnabled() || TBSafeMode() ||
-        ![bid isKindOfClass:[NSString class]] || ![bid containsString:@"."]) return nil;
-    if (!isfinite(size.width) || !isfinite(size.height) ||
-        size.width < 1 || size.height < 1 || size.width > 512 || size.height > 512 ||
-        !isfinite(scale) || scale < 1 || scale > 4) return nil;
-    // App-image identity comes from ISIcon itself, never a preference owner ID.
-    UIImage *image = TBImageForBundle(bid);
-    // Calendar's desktop provider stays untouched; Settings requests its static App icon.
-    if (!image && [bid isEqualToString:@"com.apple.mobilecal"]) {
-        [gLock lock];
-        TBLoadIndex();
-        NSString *path = gIndex[bid];
-        [gLock unlock];
-        if (path.length) image = TBIconFinalImage([[UIImage alloc] initWithContentsOfFile:path]);
-    }
-    if (!image) return nil;
-    TBInfo info = { size, scale, 0 };
-    return TBFitImage(image, info);
-}
-
-static id TBSettingsConcreteImage(NSString *bid, id original);
-static id TBSettingsISObjectImage(id icon, id original) {
-    return TBSettingsConcreteImage(TBSettingsISBundleID(icon),original);
-}
-
-static id tb_settingsISSize(id self, SEL selector, CGSize size, double scale) {
-    id native = o_settingsISSize ? ((TBSettingsISSizeFn)o_settingsISSize)(self, selector, size, scale) : nil;
-    // Preserve UIImage or IFImage return contracts; unknown wrappers pass through.
-    return TBSettingsConcreteImage(TBSettingsISBundleID(self),native);
-}
-
-struct TBSettingsBlockHeader {
-    void *isa;
-    int flags;
-    int reserved;
-    void *invoke;
-    const unsigned long *descriptor;
-};
-static BOOL TBSettingsCGCompletionMatches(id block) {
-    if (!block) return NO;
-    const struct TBSettingsBlockHeader *header = (__bridge const void *)block;
-    if (!(header->flags & (1 << 30)) || !header->descriptor) return NO;
-    const unsigned char *entry = (const unsigned char *)header->descriptor + 2 * sizeof(unsigned long);
-    if (header->flags & (1 << 25)) entry += 2 * sizeof(void *);
-    const char *types = *(const char * const *)entry;
-    if (!types) return NO;
-    @try {
-        NSMethodSignature *signature = [NSMethodSignature signatureWithObjCTypes:types];
-        if (!signature || signature.numberOfArguments != 2 ||
-            *TBPSUnqualifiedType(signature.methodReturnType) != 'v') return NO;
-        const char *argument = TBPSUnqualifiedType([signature getArgumentTypeAtIndex:1]);
-        return strcmp(argument, @encode(CGImageRef)) == 0;
-    } @catch (NSException *exception) { return NO; }
-}
-
-static void tb_settingsISAsync(id self, SEL selector, id descriptor, id completion) {
-    if (!o_settingsISAsync) return;
-    TBSettingsISAsyncFn native = (TBSettingsISAsyncFn)o_settingsISAsync;
-    if (gTBSettingsNativeIcon || !TBSettingsCGCompletionMatches(completion)) {
-        native(self, selector, descriptor, completion);
-        return;
-    }
-    NSString *bid = TBSettingsISBundleID(self);
-    if (![bid isKindOfClass:[NSString class]] || ![bid containsString:@"."]) {
-        native(self, selector, descriptor, completion);
-        return;
-    }
-    // Keep native delivery timing, queue and single completion. The block ABI is
-    // checked above; unfamiliar signatures are never wrapped or guessed.
-    void (^callback)(CGImageRef) = completion;
-    native(self, selector, descriptor, ^(CGImageRef original) {
-        UIImage *replacement = nil;
-        @try {
-            if (original) {
-                double scale = [UIScreen mainScreen].scale;
-                @try {
-                    id value = [descriptor valueForKey:@"sanitizedScale"];
-                    if ([value respondsToSelector:@selector(doubleValue)]) scale = [value doubleValue];
-                } @catch (NSException *exception) {}
-                if (isfinite(scale) && scale >= 1 && scale <= 4) {
-                    CGSize size = CGSizeMake(CGImageGetWidth(original) / scale,
-                                             CGImageGetHeight(original) / scale);
-                    replacement = TBSettingsISImage(bid, size, scale);
-                }
-            }
-        } @catch (NSException *exception) { replacement = nil; }
-        callback(replacement.CGImage ?: original);
-    });
-}
-
-static BOOL TBSettingsISSizeMatches(Class cls) {
-    Method method = class_getInstanceMethod(cls, NSSelectorFromString(@"imageForSize:scale:"));
-    if (!TBPSMethodMatches(method, "@@:{d")) return NO;
-    char *type = method_copyArgumentType(method, 2);
-    BOOL matches = type && strcmp(TBPSUnqualifiedType(type), @encode(CGSize)) == 0;
-    free(type);
-    return matches;
-}
-
-// ISIcon is a class cluster: concrete App icons override the base methods and
-// return IFImage, not UIImage. Keep the fix in Preferences and at the source.
-static IMP o_settingsConcreteImage, o_settingsConcreteAsync;
-static const void *kTBSettingsIFReplacement = &kTBSettingsIFReplacement;
-typedef id (*TBSettingsIFInitFn)(__attribute__((ns_consumed)) id, SEL,
-    CGImageRef, double, CGSize, BOOL, CGSize) __attribute__((ns_returns_retained));
-
-static Method TBSettingsIFMethod(Class cls, const char *name, const char *types) {
-    Method method = cls ? class_getInstanceMethod(cls, sel_registerName(name)) : NULL;
-    const char *actual = method ? method_getTypeEncoding(method) : NULL;
-    return actual && strcmp(actual, types) == 0 ? method : NULL;
-}
-
-static BOOL TBSettingsIFGeometryValid(double scale, CGSize size, CGSize minimum, CGSize pixels) {
-    return isfinite(scale) && scale >= 1 && scale <= 4 &&
-        isfinite(size.width) && isfinite(size.height) && size.width >= 1 && size.height >= 1 &&
-        size.width <= 512 && size.height <= 512 &&
-        isfinite(minimum.width) && isfinite(minimum.height) && minimum.width >= 0 && minimum.height >= 0 &&
-        minimum.width <= size.width && minimum.height <= size.height &&
-        isfinite(pixels.width) && isfinite(pixels.height) &&
-        fabs(size.width*scale-pixels.width) <= 0.001 &&
-        fabs(size.height*scale-pixels.height) <= 0.001;
-}
-static id TBSettingsIFImage(NSString *bid, id original) {
-    if (!original || gTBSettingsNativeIcon || !TBEnabled() || TBSafeMode()) return original;
-    Class imageClass = NSClassFromString(@"IFImage"), cacheClass = NSClassFromString(@"IFCacheImage");
-    if (!imageClass || !cacheClass || ![cacheClass isSubclassOfClass:imageClass] ||
-        ![original isKindOfClass:imageClass] ||
-        objc_getAssociatedObject(original, kTBSettingsIFReplacement)) return original;
-    Class cls = object_getClass(original);
-    Method cg = TBSettingsIFMethod(cls,"cgImage","^{CGImage=}16@0:8");
-    Method scaleMethod = TBSettingsIFMethod(cls,"scale","d16@0:8");
-    Method pixelMethod = TBSettingsIFMethod(cls,"pixelSize","{CGSize=dd}16@0:8");
-    Method minimumMethod = TBSettingsIFMethod(cls,"minimumSize","{CGSize=dd}16@0:8");
-    Method iconMethod = TBSettingsIFMethod(cls,"iconSize","{CGSize=dd}16@0:8");
-    Method placeholderMethod = TBSettingsIFMethod(cls,"placeholder","B16@0:8");
-    Method largestMethod = TBSettingsIFMethod(cls,"largest","B16@0:8");
-    Method largestSetter = TBSettingsIFMethod(cacheClass,"setLargest:","v20@0:8B16");
-    Method initializer = TBSettingsIFMethod(cacheClass,
-        "initWithCGImage:scale:minimumSize:placeholder:iconSize:",
-        "@68@0:8^{CGImage=}16d24{CGSize=dd}32B48{CGSize=dd}52");
-    if (!cg || !scaleMethod || !pixelMethod || !minimumMethod || !iconMethod ||
-        !placeholderMethod || !largestMethod || !largestSetter || !initializer) return original;
-    BOOL placeholder = ((BOOL(*)(id,SEL))method_getImplementation(placeholderMethod))(
-        original,method_getName(placeholderMethod));
-    if (placeholder) return original;
-    double scale = ((double(*)(id,SEL))method_getImplementation(scaleMethod))(original,method_getName(scaleMethod));
-    CGSize pixels = ((CGSize(*)(id,SEL))method_getImplementation(pixelMethod))(original,method_getName(pixelMethod));
-    CGSize minimum = ((CGSize(*)(id,SEL))method_getImplementation(minimumMethod))(original,method_getName(minimumMethod));
-    CGSize size = ((CGSize(*)(id,SEL))method_getImplementation(iconMethod))(original,method_getName(iconMethod));
-    BOOL largest = ((BOOL(*)(id,SEL))method_getImplementation(largestMethod))(original,method_getName(largestMethod));
-    if (!TBSettingsIFGeometryValid(scale,size,minimum,pixels)) return original;
-    CGImageRef native = ((CGImageRef(*)(id,SEL))method_getImplementation(cg))(original,method_getName(cg));
-    if (!native || CGImageGetWidth(native) != pixels.width || CGImageGetHeight(native) != pixels.height) return original;
-    UIImage *themed = TBSettingsISImage(bid,size,scale);
-    if (!themed.CGImage || CGImageGetWidth(themed.CGImage) != pixels.width ||
-        CGImageGetHeight(themed.CGImage) != pixels.height) return original;
-    id result = ((TBSettingsIFInitFn)method_getImplementation(initializer))(
-        [cacheClass alloc],method_getName(initializer),themed.CGImage,scale,minimum,NO,size);
-    if (!result) return original;
-    ((void(*)(id,SEL,BOOL))method_getImplementation(largestSetter))(result,method_getName(largestSetter),largest);
-    objc_setAssociatedObject(result,kTBSettingsIFReplacement,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return result;
-}
-
-static id TBSettingsConcreteImage(NSString *bid, id original) {
-    TB_RENDER_SCOPE();
-    @try {
-        if (!TBBIDLooksUsable(bid) || [bid hasPrefix:@"com.apple.graphic-icon."]) return original;
-        if ([original isKindOfClass:[UIImage class]]) {
-            UIImage *native = original;
-            return TBSettingsISImage(bid,native.size,native.scale) ?: original;
-        }
-        return TBSettingsIFImage(bid,original);
-    } @catch (NSException *exception) { return original; }
-}
-
-// Only inspect compiler-created blocks, and preserve unfamiliar callback ABIs.
-static BOOL TBSettingsIsBlock(id block) {
-    static Class root;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        for (Class cls=object_getClass(^{ });cls;cls=class_getSuperclass(cls))
-            if (class_getSuperclass(cls)==[NSObject class]) { root=cls; break; }
-    });
-    if (!root) return NO;
-    for (Class cls=object_getClass(block);cls;cls=class_getSuperclass(cls))
-        if (cls==root) return YES;
-    return NO;
-}
-static BOOL TBSettingsIsObjectType(const char *type) {
-    type=TBPSUnqualifiedType(type);
-    return type[0]=='@' && (type[1]=='\0' || type[1]=='"');
-}
-static unsigned int TBSettingsObjectCompletionShape(id block) {
-    if (!TBSettingsIsBlock(block)) return 0;
-    const struct TBSettingsBlockHeader *header=(__bridge const void *)block;
-    if (!(header->flags & (1<<30)) || (header->flags & (1<<29)) || !header->descriptor) return 0;
-    const unsigned char *entry=(const unsigned char *)header->descriptor+2*sizeof(unsigned long);
-    if (header->flags & (1<<25)) entry+=2*sizeof(void *);
-    const char *types=NULL; memcpy(&types,entry,sizeof(types));
-    if (!types || strnlen(types,256)==256) return 0;
-    @try {
-        NSMethodSignature *signature=[NSMethodSignature signatureWithObjCTypes:types];
-        NSUInteger count=signature.numberOfArguments;
-        if (!signature || *TBPSUnqualifiedType(signature.methodReturnType)!='v' ||
-            (count!=2 && count!=3) || strcmp([signature getArgumentTypeAtIndex:0],"@?") ||
-            !TBSettingsIsObjectType([signature getArgumentTypeAtIndex:1]) ||
-            (count==3 && !TBSettingsIsObjectType([signature getArgumentTypeAtIndex:2]))) return 0;
-        return (unsigned int)count-1;
-    } @catch (NSException *exception) { return 0; }
-}
-
-static id tb_settingsConcreteImage(id self, SEL selector, id descriptor) {
-    id original=o_settingsConcreteImage ? ((id(*)(id,SEL,id))o_settingsConcreteImage)(self,selector,descriptor) : nil;
-    return TBSettingsConcreteImage(TBSettingsISBundleID(self),original);
-}
-static void tb_settingsConcreteAsync(id self, SEL selector, id descriptor, id completion) {
-    if (!o_settingsConcreteAsync) return;
-    TBSettingsISAsyncFn native=(TBSettingsISAsyncFn)o_settingsConcreteAsync;
-    NSString *bid=TBSettingsISBundleID(self);
-    unsigned int shape=TBSettingsObjectCompletionShape(completion);
-    if (gTBSettingsNativeIcon || !TBBIDLooksUsable(bid) || !shape) {
-        native(self,selector,descriptor,completion); return;
-    }
-    if (shape==1) {
-        void (^callback)(id)=[completion copy];
-        native(self,selector,descriptor,^(id image) { callback(TBSettingsConcreteImage(bid,image)); });
-    } else {
-        void (^callback)(id,id)=[completion copy];
-        native(self,selector,descriptor,^(id image,id error) {
-            callback(error ? image : TBSettingsConcreteImage(bid,image),error);
-        });
-    }
-}
-
 static id tb_isicon_image(id self, SEL _cmd, id descriptor) {
     TB_RENDER_SCOPE();
     id ret = o_isiconImg ? o_isiconImg(self, _cmd, descriptor) : nil;
     if (!TBEnabled() || TBSafeMode()) return ret;
-    if ([TBProcName() isEqualToString:@"Preferences"])
-        return TBSettingsISObjectImage(self, ret);
 
     NSString *bid = TBBIDFromISIcon(self);
     if (!TBIsDynamicBID(bid)) return ret;
@@ -4142,8 +3535,6 @@ static id tb_isicon_image2(id self, SEL _cmd, id descriptor) {
     TB_RENDER_SCOPE();
     id ret = o_isiconImg2 ? o_isiconImg2(self, _cmd, descriptor) : nil;
     if (!TBEnabled() || TBSafeMode()) return ret;
-    if ([TBProcName() isEqualToString:@"Preferences"])
-        return TBSettingsISObjectImage(self, ret);
 
     NSString *bid = TBBIDFromISIcon(self);
     if (!TBIsDynamicBID(bid)) return ret;
@@ -4253,9 +3644,27 @@ static UIImage *TBCalendarTextOverlay(UIImage *native, TBInfo info) {
     return out;
 }
 
-/// 设置页图标 / 通知中心 共用 UIKit 应用图标入口
+static UIImage *TBClockThemedNamedResource(NSString *name, UIImage *sys) {
+    TB_RENDER_SCOPE();
+    UIImage *raw = TBResourceImage(name);
+    if (!raw) return nil;
+    if (![name hasPrefix:@"ClockIconBackground"]) {
+        return TBMatchSystemGeometry(raw, sys);
+    }
+    CGSize want = (sys && sys.size.width >= 2 && sys.size.height >= 2) ? sys.size : raw.size;
+    CGFloat scale = (sys && sys.scale > 0) ? sys.scale : (raw.scale > 0 ? raw.scale : 3.0);
+    NSString *ck = [NSString stringWithFormat:@"res|%@|%@|%.0fx%.0f|%.1f",
+                    TBActiveTheme() ?: @"", name, want.width, want.height, scale];
+    UIImage *cached = [gClockFaceCache objectForKey:ck];
+    if (cached) return cached;
+    UIImage *img = TBClockRoundedFace(TBMatchSystemGeometry(raw, sys));
+    if (img) [gClockFaceCache setObject:img forKey:ck];
+    return img;
+}
+
+/// UIKit 应用图标入口
 static BOOL TBUIKitIconEnabled(void) {
-    return !gTBSettingsNativeIcon;   // ★ 1.45：设置页图标开关已删除 → 恒开
+    return YES;
 }
 
 /// UIKit 私有 format 参数里能识别的「请求尺寸」。只用于系统原实现没给图时的兜底，
@@ -4326,7 +3735,6 @@ static UIImage *TBUIKitSizedThemeIcon(UIImage *theme, id self, SEL _cmd, id iden
 
 static UIImage *tb_appIconImageForBID(id self, SEL _cmd, id identifier, int format) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon) return o_appIcon ? o_appIcon(self, _cmd, identifier, format) : nil;
     if (TBUIKitIconEnabled() && [identifier isKindOfClass:[NSString class]] && [identifier length]) {
         UIImage *img = TBImageForBundle(identifier);
         if (img) {
@@ -4359,7 +3767,6 @@ static UIImage *tb_appIconImageForBID(id self, SEL _cmd, id identifier, int form
 
 static UIImage *tb_appIconImageForBIDScale(id self, SEL _cmd, id identifier, int format, double scale) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon) return o_appIconScale ? o_appIconScale(self, _cmd, identifier, format, scale) : nil;
     if (TBUIKitIconEnabled() && [identifier isKindOfClass:[NSString class]] && [identifier length]) {
         UIImage *img = TBImageForBundle(identifier);
         if (img) {
@@ -4391,14 +3798,11 @@ static UIImage *tb_imageNamed(id self, SEL _cmd, NSString *name) {
         return o_imageNamed ? o_imageNamed(self, _cmd, name) : nil;
     }
     UIImage *sys0 = o_imageNamed ? o_imageNamed(self, _cmd, name) : nil;
-    UIImage *img = TBMatchSystemGeometry(TBResourceImage(name), sys0);
-    if (img && [name hasPrefix:@"ClockIconBackground"]) img = TBClockRoundedFace(img);
+    UIImage *img = TBClockThemedNamedResource(name, sys0);
     if (img) {
         TBDiagResource(self, _cmd, name, img, @"UIImage themed resource");
         gServe++;
-        if (name.length < 48) TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString],
-                                        @"res2 imageNamed %@", name);
-        TBLog(@"serve 资源 %@", name);
+        TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString], @"res2 imageNamed %@", name);
         return img;
     }
     TBDiagResource(self, _cmd, name, sys0, @"UIImage original resource");
@@ -4413,14 +3817,11 @@ static UIImage *tb_imageNamedInBundle(id self, SEL _cmd, NSString *name, NSBundl
         return o_imageNamedInBundle ? o_imageNamedInBundle(self, _cmd, name, bundle) : nil;
     }
     UIImage *sys = o_imageNamedInBundle ? o_imageNamedInBundle(self, _cmd, name, bundle) : nil;
-    UIImage *img = TBMatchSystemGeometry(TBResourceImage(name), sys);
-    if (img && [name hasPrefix:@"ClockIconBackground"]) img = TBClockRoundedFace(img);
+    UIImage *img = TBClockThemedNamedResource(name, sys);
     if (img) {
         TBDiagResource(self, _cmd, name, img, @"UIImage themed resource");
         gServe++;
-        if (name.length < 48) TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString],
-                                        @"res2 inBundle %@", name);
-        TBLog(@"serve 资源(bundle) %@", name);
+        TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString], @"res2 inBundle %@", name);
         return img;
     }
     TBDiagResource(self, _cmd, name, sys, @"UIImage original resource");
@@ -4433,20 +3834,15 @@ static UIImage *tb_imageNamedInBundleTrait(id self, SEL _cmd, NSString *name, NS
         return o_imageNamedInBundleTrait ? o_imageNamedInBundleTrait(self, _cmd, name, bundle, trait) : nil;
     }
     UIImage *sys = o_imageNamedInBundleTrait ? o_imageNamedInBundleTrait(self, _cmd, name, bundle, trait) : nil;
-    UIImage *img = TBMatchSystemGeometry(TBResourceImage(name), sys);
+    UIImage *img = TBClockThemedNamedResource(name, sys);
     if (img) {
         TBDiagResource(self, _cmd, name, img, @"UIImage themed resource");
         gServe++;
-        if (name.length < 48) TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString],
-                                        @"res2 inBundleTrait %@", name);
-        // 时钟表盘素材：这条路径（系统按名字取资源）也要「圆角 + 白底」，
-        // 否则半透明玻璃会透出系统那块深色底盘 → 显示发黑（资源路径之前漏了这步）
+        TBLogOnce([@"res2|" stringByAppendingString:name.lowercaseString], @"res2 inBundleTrait %@", name);
         if ([name hasPrefix:@"ClockIconBackground"]) {
-            img = TBClockRoundedFace(img);
             TBLogOnce([@"facefeed|res|" stringByAppendingString:(TBActiveTheme() ?: @"")],
                       @"表盘供图[资源路径] 主题=%@ %@", TBActiveTheme() ?: @"?", name);
         }
-        TBLog(@"serve 资源(bundleTrait) %@", name);
         return img;
     }
     TBDiagResource(self, _cmd, name, sys, @"UIImage original resource");
@@ -4507,7 +3903,6 @@ static BundlePathDirFn o_pathForResDir;
 
 static NSString *TBResourcePathNamed(NSString *name, NSString *ext) {
     TB_RENDER_SCOPE();
-    if (gTBSettingsNativeIcon) return nil;
     if (!name.length || TBSafeMode() || !TBEnabled()) return nil;
     [gLock lock];
     TBLoadIndex();
@@ -4550,123 +3945,6 @@ static NSString *tb_pathForResDir(id self, SEL _cmd, NSString *name, NSString *e
 
 #pragma mark - 桌面时钟（SBHClockApplicationIconImageView 自己合成表盘+指针，绕过图片缓存）
 
-
-#pragma mark - 设置页图标（PSSpecifier，17.2 头文件确认）
-
-// - (void)setupIconImageWithBundle:(id)bundle;
-// - (void)setupIconImageWithPath:(id)path;
-// 设置页每个 App 行的图标由这里生成，之前的 UIImage/ISIcon hook 都不会被调用。
-typedef void (*SetupIconFn)(id, SEL, id);
-static SetupIconFn o_setupIconBundle;
-
-/// 从 PSSpecifier 取 bundleID：identifier / bundleID / propertyForKey:
-static NSString *TBBidFromSpecifier(id spec) {
-    @try {
-        for (NSString *k in @[ @"identifier", @"bundleIdentifier" ]) {
-            if ([spec respondsToSelector:NSSelectorFromString(k)]) {
-                id v = ((id (*)(id, SEL))objc_msgSend)(spec, NSSelectorFromString(k));
-                if ([v isKindOfClass:[NSString class]] && [(NSString *)v containsString:@"."]) return v;
-            }
-        }
-        if ([spec respondsToSelector:NSSelectorFromString(@"propertyForKey:")]) {
-            id v = ((id (*)(id, SEL, id))objc_msgSend)(spec, NSSelectorFromString(@"propertyForKey:"), @"bundleID");
-            if ([v isKindOfClass:[NSString class]] && [(NSString *)v containsString:@"."]) return v;
-            v = ((id (*)(id, SEL, id))objc_msgSend)(spec, NSSelectorFromString(@"propertyForKey:"), @"applicationBundleIdentifier");
-            if ([v isKindOfClass:[NSString class]] && [(NSString *)v containsString:@"."]) return v;
-        }
-    } @catch (NSException *e) {}
-    return nil;
-}
-
-/// 按原图尺寸返回主题图（0.15.93：设置主页 App 列表的图标是 specifier.icon 提供的，
-/// setupIconImageWithBundle: 在 17.2 上不触发，所以补 getter/setter 两条）
-static UIImage *TBThemedIconLike(UIImage *orig, NSString *bid) {
-    if (!bid.length) return nil;
-    if (!TBUIKitIconEnabled() || !TBEnabled() || TBSafeMode()) return nil;
-    UIImage *img = TBImageForBundle(bid);
-    if (![img isKindOfClass:[UIImage class]]) return nil;
-    UIImage *out = TBApplyIconEffects(TBApplyIconShape(img, NO)) ?: img;
-    if ([orig isKindOfClass:[UIImage class]] && orig.size.width > 1) {
-        TBInfo info = { orig.size, orig.scale > 0.5 ? orig.scale : 3.0, 0 };
-        UIImage *sized = TBFitCached(out, info, bid);
-        if (sized) out = sized;
-    }
-    return out;
-}
-
-static UIImage *(*o_specIcon)(id, SEL);
-static UIImage *tb_specIcon(id self, SEL _cmd) {
-    UIImage *orig = o_specIcon ? o_specIcon(self, _cmd) : nil;
-    @try {
-        NSString *bid = TBBidFromSpecifier(self);
-        UIImage *out = TBThemedIconLike(orig, bid);
-        if (out) {
-            TBLogOnce([@"specicon|" stringByAppendingString:bid], @"设置页图标(specifier.icon)：%@ 已替换", bid);
-            return out;
-        }
-    } @catch (NSException *e) {}
-    return orig;
-}
-
-static void (*o_specSetIcon)(id, SEL, id);
-static void tb_specSetIcon(id self, SEL _cmd, id icon) {
-    @try {
-        NSString *bid = TBBidFromSpecifier(self);
-        UIImage *out = TBThemedIconLike((UIImage *)icon, bid);
-        if (out) { if (o_specSetIcon) o_specSetIcon(self, _cmd, out); return; }
-    } @catch (NSException *e) {}
-    if (o_specSetIcon) o_specSetIcon(self, _cmd, icon);
-}
-
-static void tb_setupIconWithBundle(id self, SEL _cmd, id bundle) {
-    if (o_setupIconBundle) o_setupIconBundle(self, _cmd, bundle);
-    // 0.15.95：先无条件确认这个 hook 到底有没有被调用（17.2 头文件里 PSSpecifier 只有
-    //   setupIconImageWithBundle: / setupIconImageWithPath: 两条图标方法，没有 icon/setIconImage:，
-    //   所以之前"设置了但没生效"很可能是写入方式不对）
-    {
-        NSString *tag = [@"spcall|" stringByAppendingString:[bundle description] ?: @"?"];
-        TBLogOnce(tag, @"设置页图标 setup 被调用：cls=%@ bundle=%@",
-                  NSStringFromClass([self class]), bundle);
-    }
-    if (!TBEnabled() || TBSafeMode() || !TBUIKitIconEnabled()) return;
-    @try {
-        NSString *bid = nil;
-        id b = bundle;
-        if ([b isKindOfClass:[NSString class]]) bid = (NSString *)b;
-        if (![bid containsString:@"."] && [bundle respondsToSelector:NSSelectorFromString(@"bundleIdentifier")]) {
-            id v = ((id (*)(id, SEL))objc_msgSend)(bundle, NSSelectorFromString(@"bundleIdentifier"));
-            if ([v isKindOfClass:[NSString class]]) bid = v;
-        }
-        if (!bid.length || ![bid containsString:@"."]) {
-            for (NSString *k in @[@"identifier", @"bundleIdentifier"]) {
-                if ([self respondsToSelector:NSSelectorFromString(k)]) {
-                    id v = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(k));
-                    if ([v isKindOfClass:[NSString class]] && [(NSString *)v containsString:@"."]) { bid = v; break; }
-                }
-            }
-        }
-        if (!bid.length) return;
-        UIImage *img = TBImageForBundle(bid);
-        if (!img) { TBLogOnce([@"spmiss|" stringByAppendingString:bid], @"miss(设置页) %@", bid); return; }
-        BOOL done = NO;
-        // ① setIconImage:（若存在）
-        if ([self respondsToSelector:NSSelectorFromString(@"setIconImage:")]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(self, NSSelectorFromString(@"setIconImage:"), img);
-            done = YES;
-        }
-        // ② KVC 写 icon（PSSpecifier 内部有 _icon，KVC 能直接命中）
-        if (!done) {
-            @try { [self setValue:img forKey:@"icon"]; done = YES; } @catch (NSException *e) {}
-        }
-        // ③ setProperty:forKey:@"icon"
-        if (!done && [self respondsToSelector:NSSelectorFromString(@"setProperty:forKey:")]) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(self, NSSelectorFromString(@"setProperty:forKey:"), img, @"icon");
-            done = YES;
-        }
-        if (done) TBLogOnce([@"spserve|" stringByAppendingString:bid], @"serve(设置页) %@", bid);
-        else TBLogOnce([@"spfail|" stringByAppendingString:bid], @"设置页图标写入失败（无可用 setter）%@", bid);
-    } @catch (NSException *e) { }
-}
 
 // 时钟视图会从 imageSet 里取这三层指针叠加上去（17.2 头文件：
 // + makeHoursHandLayerWithImageSet: / makeMinutesHandLayerWithImageSet: /
@@ -5414,7 +4692,6 @@ static void TBInstallClockContentsHooks(void) {
     // 指针与中心点完全交回系统，不再注入主题针集。
 }
 
-static BOOL gDoneSpecifier = NO;
 static BOOL gDoneGen = NO;
 static BOOL gDoneISGeneration = NO;
 static BOOL gDoneIconImageView = NO;
@@ -5452,16 +4729,14 @@ static void TBInstall(void) {
     Class icon  = NSClassFromString(@"SBIcon");
     Class isicon = NSClassFromString(@"ISIcon");
     Class activity = NSClassFromString(@"UIActivity");
-    Class spec = NSClassFromString(@"PSSpecifier");
     Class clockView = NSClassFromString(@"SBHClockApplicationIconImageView");
     if (gIsPrimary) {
-        TBLog(@"=== iOS 版本=%d 类状态: SBHIconImageCache=%@ SBIcon=%@ ISIcon=%@ UIActivity=%@ PSSpecifier=%@ ClockView=%@ ===",
+        TBLog(@"=== iOS 版本=%d 类状态: SBHIconImageCache=%@ SBIcon=%@ ISIcon=%@ UIActivity=%@ ClockView=%@ ===",
               iosVer,
               cache ? @"有" : @"无",
               icon ? @"有" : @"无",
               isicon ? @"有" : @"无",
               activity ? @"有" : @"无",
-              spec ? @"有" : @"无",
               clockView ? @"有" : @"无");
     }
 
@@ -5505,20 +4780,6 @@ static void TBInstall(void) {
         }
     }
 
-    if ([TBProcName() isEqualToString:@"Preferences"]) {
-        // The class-cluster implementation must be hooked separately from ISIcon.
-        // Per-method original slots make the existing finite retries idempotent.
-        Class concrete=NSClassFromString(@"ISConcreteIcon");
-        TBPSInstallMethod(concrete,NSSelectorFromString(@"imageForDescriptor:"),
-                          (IMP)tb_settingsConcreteImage,&o_settingsConcreteImage,"@@:@");
-        TBPSInstallMethod(concrete,NSSelectorFromString(@"getImageForImageDescriptor:completion:"),
-                          (IMP)tb_settingsConcreteAsync,&o_settingsConcreteAsync,"v@:@@");
-        TBPSInstallMethod(isicon,NSSelectorFromString(@"getCGImageForImageDescriptor:completion:"),
-                          (IMP)tb_settingsISAsync,&o_settingsISAsync,"v@:@@");
-        if (TBSettingsISSizeMatches(isicon))
-            TBPSInstallMethod(isicon,NSSelectorFromString(@"imageForSize:scale:"),
-                              (IMP)tb_settingsISSize,&o_settingsISSize,"@@:{d");
-    }
 
     // 桌面时钟图标（运行时检测）
     if (clockView && !gDoneClock) {
@@ -5572,45 +4833,6 @@ static void TBInstall(void) {
         //（三根一样粗、橙秒针消失）。改由资源重定向提供 ClockIconBackgroundSquare，
         // 让系统自己合成底图与指针 —— 与 SnowBoard 一致。
 
-    if (spec && !gDoneSpecifier && ![TBProcName() isEqualToString:@"Preferences"]) {
-        gDoneSpecifier=YES;
-        if (TBHasMethod(spec,@"setupIconImageWithBundle:"))
-            o_setupIconBundle=(SetupIconFn)TBHook(spec,@"setupIconImageWithBundle:",
-                (IMP)tb_setupIconWithBundle,"PSSpecifier 设置页图标");
-    }
-    // Independent original slots permit the existing finite installation retries.
-    if ([TBProcName() isEqualToString:@"Preferences"]) {
-        Class cell=NSClassFromString(@"PSTableCell");
-        TBPSInstallMethod(cell,NSSelectorFromString(@"getIcon"),(IMP)tb_psGetIcon,&o_tbPSGetIcon,"@@:");
-        TBPSInstallMethod(cell,NSSelectorFromString(@"getLazyIcon"),(IMP)tb_psGetLazyIcon,&o_tbPSGetLazyIcon,"@@:");
-        TBPSInstallMethod(cell,NSSelectorFromString(@"getIconFromIconServices"),
-                          (IMP)tb_psGetIconFromServices,&o_tbPSGetIconFromServices,"@@:");
-        TBPSInstallMethod(cell,NSSelectorFromString(@"setIcon:"),(IMP)tb_psSetIcon,&o_tbPSSetIcon,"v@:@");
-        TBPSInstallMethod(cell,NSSelectorFromString(@"prepareForReuse"),
-                          (IMP)tb_psPrepareForReuse,&o_tbPSPrepareForReuse,"v@:");
-
-        // iOS 17 设置首页的 App 行由 UITableViewCell/UITableViewModel 驱动，
-        // 不一定经过 PSTableCell。复用后系统会把原图写回，按可见行补刷主题图。
-        Class tableCell=NSClassFromString(@"UITableViewCell");
-        TBPSInstallMethod(tableCell,NSSelectorFromString(@"prepareForReuse"),
-                          (IMP)tb_prepareReuse,&o_prepareReuse,"v@:");
-        static BOOL sSettingsRefreshScheduled = NO;
-        if (!sSettingsRefreshScheduled) {
-            sSettingsRefreshScheduled = YES;
-            for (double d=0.8; d<=3.2; d+=0.6) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(d*NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ TBRefreshSettingsIconsBatch(@"启动"); });
-            }
-            static NSTimer *sTimer = nil;
-            if (!sTimer) {
-                sTimer = [NSTimer timerWithTimeInterval:1.2 repeats:YES block:^(NSTimer *timer) {
-                    TBRefreshSettingsIconsBatch(@"定时");
-                }];
-                sTimer.tolerance=0.3;
-                [[NSRunLoop mainRunLoop] addTimer:sTimer forMode:NSRunLoopCommonModes];
-            }
-        }
-    }
 
     // UIActivity 分享面板图标（运行时检测）
     if (activity && !gDoneActivity) {

@@ -18,6 +18,8 @@
     BOOL fxChecked[2];
     NSMutableDictionary *globalImgCache, *badgeThemeImgCache;
     NSString *globalCacheTheme, *badgeThemeImgCacheTheme;
+    NSString *globalMaskSig;
+    BOOL globalMaskSigChecked;
     BOOL shadowParamsChecked, shadowOn;
     double shadowStrength;
 }
@@ -31,7 +33,7 @@
         generation = seq;
         renderLock = [[NSRecursiveLock alloc] init];
         imageCache = [[NSCache alloc] init]; imageCache.countLimit = 600;
-        clockFaceCache = [[NSCache alloc] init]; clockFaceCache.countLimit = 8;
+        clockFaceCache = [[NSCache alloc] init]; clockFaceCache.countLimit = 32;
         fitCache = [NSMutableDictionary dictionary];
         resourceCache = [NSMutableDictionary dictionary];
     }
