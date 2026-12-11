@@ -1,3 +1,5 @@
+#import <os/lock.h>
+
 // Private to ThemeBoardEngine.m. Rendering keeps a committed generation until a
 // fully prepared candidate is published. No UI objects belong to this state.
 @interface TBThemeRenderState : NSObject {
@@ -42,6 +44,7 @@
 @end
 
 static TBThemeRenderState *gCommittedThemeState;
+static os_unfair_lock gCommittedStateLock = OS_UNFAIR_LOCK_INIT;
 static __thread void *gScopedThemeState;
 
 static NSDictionary *TBReadPreferenceValues(void) {
@@ -69,17 +72,24 @@ static NSDictionary *TBReadPreferenceValues(void) {
 }
 
 static TBThemeRenderState *TBCommittedState(void) {
-    @synchronized ([TBThemeRenderState class]) {
-        if (!gCommittedThemeState)
-            gCommittedThemeState = [[TBThemeRenderState alloc] initWithPreferences:TBReadPreferenceValues() generation:0];
-        return gCommittedThemeState;
-    }
+    os_unfair_lock_lock(&gCommittedStateLock);
+    TBThemeRenderState *state = gCommittedThemeState;
+    os_unfair_lock_unlock(&gCommittedStateLock);
+    if (state) return state;
+    TBThemeRenderState *fresh = [[TBThemeRenderState alloc] initWithPreferences:TBReadPreferenceValues() generation:0];
+    os_unfair_lock_lock(&gCommittedStateLock);
+    if (!gCommittedThemeState) gCommittedThemeState = fresh;
+    state = gCommittedThemeState;
+    os_unfair_lock_unlock(&gCommittedStateLock);
+    return state;
 }
 static TBThemeRenderState *TBCurrentRenderState(void) {
     return gScopedThemeState ? (__bridge TBThemeRenderState *)gScopedThemeState : TBCommittedState();
 }
 static void TBPublishRenderState(TBThemeRenderState *state) {
-    @synchronized ([TBThemeRenderState class]) { gCommittedThemeState = state; }
+    os_unfair_lock_lock(&gCommittedStateLock);
+    gCommittedThemeState = state;
+    os_unfair_lock_unlock(&gCommittedStateLock);
 }
 
 typedef struct {

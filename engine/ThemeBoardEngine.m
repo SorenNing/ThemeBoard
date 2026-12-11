@@ -1485,6 +1485,18 @@ static UIImage *TBImageForBundle(NSString *bid) {
     // 时钟：表盘当普通图标图交给系统（IconBundles 优先，没有则用 Bundles 的表盘素材），
     // 指针/轴心由 imageSet 注入 —— 与 SnowBoard 一致。
 
+    BOOL isCalendar = [bid isEqualToString:@"com.apple.mobilecal"];
+    NSString *cacheKey = bid;
+    if (isCalendar) {
+        // 日历按天缓存，跨天自动重画
+        NSDateFormatter *dfd = [[NSDateFormatter alloc] init];
+        dfd.dateFormat = @"yyyyMMdd";
+        cacheKey = [bid stringByAppendingFormat:@"|%@", [dfd stringFromDate:[NSDate date]]];
+    }
+    id cached = [gImageCache objectForKey:cacheKey];
+    if (cached == (id)[NSNull null]) return nil;
+    if ([cached isKindOfClass:[UIImage class]]) return (UIImage *)cached;
+
     [gLock lock];
     TBLoadIndex();
     NSString *path = gIndex[bid];
@@ -1507,21 +1519,13 @@ static UIImage *TBImageForBundle(NSString *bid) {
         // ClockIcon*.png / CalendarIcon*.png，而不是 IconBundles/<包名>.png
         path = TBDynamicResourcePath(bid);
         if (path) cameFromMaterial = YES;
-        if (!path) return nil;
+        if (!path) {
+            [gImageCache setObject:[NSNull null] forKey:cacheKey];
+            return nil;
+        }
         TBLogOnce([@"dynsrc|" stringByAppendingString:bid],
                   @"dynamic 图来自 Bundles: %@ → %@", bid, path.lastPathComponent);
     }
-
-    BOOL isCalendar = [bid isEqualToString:@"com.apple.mobilecal"];
-    NSString *cacheKey = bid;
-    if (isCalendar) {
-        // 日历按天缓存，跨天自动重画
-        NSDateFormatter *dfd = [[NSDateFormatter alloc] init];
-        dfd.dateFormat = @"yyyyMMdd";
-        cacheKey = [bid stringByAppendingFormat:@"|%@", [dfd stringFromDate:[NSDate date]]];
-    }
-    UIImage *cached = [gImageCache objectForKey:cacheKey];
-    if (cached) return cached;
 
     UIImage *img = [[UIImage alloc] initWithContentsOfFile:path];   // 不用被 hook 的类方法
     if (img && isCalendar) {
@@ -2300,7 +2304,8 @@ static void tb_setImageOnIconView(id self, SEL _cmd, id image) {
                 icon = ((id (*)(id, SEL))objc_msgSend)(self, NSSelectorFromString(@"icon"));
             }
             NSString *bid = TBBIDFromIcon(icon);
-            if (bid) {
+            if (bid && ![bid isEqualToString:@"com.apple.mobiletimer"] &&
+                ![bid isEqualToString:@"com.apple.mobilecal"]) {
                 UIImage *img = TBImageForBundle(bid);
                 if (img) {
                     // 只调用一次原实现，用主题图（不递归）
@@ -2412,6 +2417,10 @@ static BOOL TBApplyThemeToIconView(id self) {
         id icon = [self respondsToSelector:iconSel] ?
             ((id (*)(id, SEL))objc_msgSend)(self, iconSel) : nil;
         NSString *bid = TBBIDFromIcon(icon);
+        if ([bid isEqualToString:@"com.apple.mobiletimer"] ||
+            [bid isEqualToString:@"com.apple.mobilecal"]) {
+            return NO;
+        }
         UIImage *theme = TBImageForBundle(bid);
         if (!theme) {
             return NO;
@@ -2803,7 +2812,8 @@ static id TBThemedForIconObject(id icon) {
     if (!TBEnabled() || TBSafeMode() || !TBApplyIconForDesktop()) return nil;
     @try {
         NSString *bid = TBBIDFromIcon(icon);
-        if (!bid.length) return nil;
+        if (!bid.length || [bid isEqualToString:@"com.apple.mobiletimer"] ||
+            [bid isEqualToString:@"com.apple.mobilecal"]) return nil;
         return TBImageForBundle(bid);
     } @catch (NSException *e) { return nil; }
 }
@@ -3793,10 +3803,10 @@ static UIImage *tb_appIconImageForBIDScale(id self, SEL _cmd, id identifier, int
 }
 
 static UIImage *tb_imageNamed(id self, SEL _cmd, NSString *name) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(name)) {
         return o_imageNamed ? o_imageNamed(self, _cmd, name) : nil;
     }
+    TB_RENDER_SCOPE();
     UIImage *sys0 = o_imageNamed ? o_imageNamed(self, _cmd, name) : nil;
     UIImage *img = TBClockThemedNamedResource(name, sys0);
     if (img) {
@@ -3812,10 +3822,10 @@ static UIImage *tb_imageNamed(id self, SEL _cmd, NSString *name) {
 /// +[UIImage imageNamed:inBundle:]、+[UIImage imageNamed:inBundle:compatibleWithTraitCollection:]
 /// SpringBoard 的时钟视图有时走这两个变体，只挂 imageNamed: 拦不到
 static UIImage *tb_imageNamedInBundle(id self, SEL _cmd, NSString *name, NSBundle *bundle) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(name)) {
         return o_imageNamedInBundle ? o_imageNamedInBundle(self, _cmd, name, bundle) : nil;
     }
+    TB_RENDER_SCOPE();
     UIImage *sys = o_imageNamedInBundle ? o_imageNamedInBundle(self, _cmd, name, bundle) : nil;
     UIImage *img = TBClockThemedNamedResource(name, sys);
     if (img) {
@@ -3829,10 +3839,10 @@ static UIImage *tb_imageNamedInBundle(id self, SEL _cmd, NSString *name, NSBundl
 }
 
 static UIImage *tb_imageNamedInBundleTrait(id self, SEL _cmd, NSString *name, NSBundle *bundle, id trait) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(name)) {
         return o_imageNamedInBundleTrait ? o_imageNamedInBundleTrait(self, _cmd, name, bundle, trait) : nil;
     }
+    TB_RENDER_SCOPE();
     UIImage *sys = o_imageNamedInBundleTrait ? o_imageNamedInBundleTrait(self, _cmd, name, bundle, trait) : nil;
     UIImage *img = TBClockThemedNamedResource(name, sys);
     if (img) {
@@ -3867,6 +3877,7 @@ static BOOL TBIsThemedResourceName(NSString *name) {
     if ([name hasPrefix:@"ClockIconBackground"]) return YES;
     // 角标底板（SBBadgeBG@3x.png）：主题/素材包里有就替换（UseThemeBadge / CustomBadgePath）
     if ([name hasPrefix:@"SBBadgeBG"]) {
+        TB_RENDER_SCOPE();
         id ub = TBPref(@"UseThemeBadge");
         if (ub && [ub boolValue]) return YES;
         id cb = TBPref(@"CustomBadgePath");
@@ -3884,10 +3895,10 @@ static BOOL TBIsThemedResourceName(NSString *name) {
 static BOOL TBIsThemedResourceName(NSString *name);
 
 static UIImage *tb_imageWithFile(id self, SEL _cmd, NSString *path) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(path.lastPathComponent)) {
         return o_imageWithFile ? o_imageWithFile(self, _cmd, path) : nil;
     }
+    TB_RENDER_SCOPE();
     UIImage *img = TBResourceImage(path);
     if (img) { TBDiagResource(self, _cmd, path.lastPathComponent, img, @"UIImage themed file"); gServe++; TBLog(@"serve 资源文件 %@", path.lastPathComponent); return img; }
 
@@ -3920,10 +3931,10 @@ static NSString *TBResourcePathNamed(NSString *name, NSString *ext) {
 }
 
 static NSString *tb_pathForRes(id self, SEL _cmd, NSString *name, NSString *ext) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(name)) {
         return o_pathForRes ? o_pathForRes(self, _cmd, name, ext) : nil;
     }
+    TB_RENDER_SCOPE();
     NSString *p = TBResourcePathNamed(name, ext);
     if (p) { TBDiagResource(self, _cmd, name, nil, p); TBLog(@"serve 资源路径 %@.%@", name, ext); return p; }
     NSString *nativePath = o_pathForRes ? o_pathForRes(self, _cmd, name, ext) : nil;
@@ -3932,10 +3943,10 @@ static NSString *tb_pathForRes(id self, SEL _cmd, NSString *name, NSString *ext)
 }
 
 static NSString *tb_pathForResDir(id self, SEL _cmd, NSString *name, NSString *ext, NSString *subdir) {
-    TB_RENDER_SCOPE();
     if (!TBIsThemedResourceName(name)) {
         return o_pathForResDir ? o_pathForResDir(self, _cmd, name, ext, subdir) : nil;
     }
+    TB_RENDER_SCOPE();
     NSString *p = TBResourcePathNamed(name, ext);
     if (p) { TBDiagResource(self, _cmd, name, nil, p); TBLog(@"serve 资源路径(in) %@.%@", name, ext); return p; }
     NSString *nativePath = o_pathForResDir ? o_pathForResDir(self, _cmd, name, ext, subdir) : nil;
@@ -4601,22 +4612,28 @@ static void TBClockClearMappedContents(UIView *v, BOOL clearLayer) {
 
 static UIImage *TBClockMaterialFace(UIView *v) {
     TB_RENDER_SCOPE();
-    if (!v) return nil;
-    NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f|%.1f", TBActiveTheme() ?: @"",
-                     v.bounds.size.width, v.bounds.size.height, [UIScreen mainScreen].scale];
-    UIImage *ready = [gClockFaceCache objectForKey:key];
-    if (ready) return ready;
-    UIImage *face = TBResourceImage(@"ClockIconBackgroundSquare");
-    if (!face) return nil;
+    if (!v || !TBEnabled() || TBSafeMode()) return nil;
+    CGFloat w = round(v.bounds.size.width);
+    CGFloat h = round(v.bounds.size.height);
+    if (w < 1 || h < 1) { w = 64; h = 64; }
     CGFloat sc = [UIScreen mainScreen].scale;
     if (sc < 0.5) sc = 3.0;
+    NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f|%.1f", TBActiveTheme() ?: @"", w, h, sc];
+    id ready = [gClockFaceCache objectForKey:key];
+    if (ready == (id)[NSNull null]) return nil;
+    if ([ready isKindOfClass:[UIImage class]]) return (UIImage *)ready;
+    UIImage *face = TBResourceImage(@"ClockIconBackgroundSquare");
+    if (!face) {
+        [gClockFaceCache setObject:[NSNull null] forKey:key];
+        return nil;
+    }
     TBInfo info;
-    info.size = v.bounds.size;
+    info.size = CGSizeMake(w, h);
     info.scale = sc;
     info.ratio = 0;
-    if (info.size.width < 1 || info.size.height < 1) info.size = CGSizeMake(64, 64);
     UIImage *out = TBClockRoundedFace(TBFitImage(face, info));
     if (out) [gClockFaceCache setObject:out forKey:key];
+    else [gClockFaceCache setObject:[NSNull null] forKey:key];
     return out;
 }
 
@@ -4722,14 +4739,15 @@ static void TBInstallRuntimeResponder(void) {
 }
 
 static void TBInstall(void) {
+    BOOL isSpringBoard = [TBProcName() isEqualToString:@"SpringBoard"];
     TBInstallRuntimeResponder();
     // 检测 iOS 主版本
     int iosVer = TBGetIOSVersion();
-    Class cache = NSClassFromString(@"SBHIconImageCache");
-    Class icon  = NSClassFromString(@"SBIcon");
+    Class cache = isSpringBoard ? NSClassFromString(@"SBHIconImageCache") : Nil;
+    Class icon  = isSpringBoard ? NSClassFromString(@"SBIcon") : Nil;
     Class isicon = NSClassFromString(@"ISIcon");
     Class activity = NSClassFromString(@"UIActivity");
-    Class clockView = NSClassFromString(@"SBHClockApplicationIconImageView");
+    Class clockView = isSpringBoard ? NSClassFromString(@"SBHClockApplicationIconImageView") : Nil;
     if (gIsPrimary) {
         TBLog(@"=== iOS 版本=%d 类状态: SBHIconImageCache=%@ SBIcon=%@ ISIcon=%@ UIActivity=%@ ClockView=%@ ===",
               iosVer,
@@ -4742,20 +4760,22 @@ static void TBInstall(void) {
 
     // UIImage / NSBundle 资源钩子（跨版本稳定）
     if (!gDoneImageHooks) {
-        o_imageNamed = (ImgNameFn)TBHookClass([UIImage class], @"imageNamed:",
-                                              (IMP)tb_imageNamed, "UIImage.imageNamed");
-        o_imageWithFile = (ImgNameFn)TBHookClass([UIImage class], @"imageWithContentsOfFile:",
-                                                 (IMP)tb_imageWithFile, "UIImage.imageWithContentsOfFile");
-        o_imageNamedInBundle = (ImgNameBundleFn)TBHookClass([UIImage class], @"imageNamed:inBundle:",
-                                                            (IMP)tb_imageNamedInBundle, "UIImage.imageNamed:inBundle");
-        o_imageNamedInBundleTrait = (ImgNameBundleTraitFn)TBHookClass([UIImage class],
-                                                            @"imageNamed:inBundle:compatibleWithTraitCollection:",
-                                                            (IMP)tb_imageNamedInBundleTrait,
-                                                            "UIImage.imageNamed:inBundle:trait");
-        o_pathForRes = (BundlePathFn)TBHookClass([NSBundle class], @"pathForResource:ofType:",
-                                                 (IMP)tb_pathForRes, "NSBundle.pathForResource");
-        o_pathForResDir = (BundlePathDirFn)TBHookClass([NSBundle class], @"pathForResource:ofType:inDirectory:",
-                                                       (IMP)tb_pathForResDir, "NSBundle.pathForResource:inDirectory");
+        if (isSpringBoard) {
+            o_imageNamed = (ImgNameFn)TBHookClass([UIImage class], @"imageNamed:",
+                                                  (IMP)tb_imageNamed, "UIImage.imageNamed");
+            o_imageWithFile = (ImgNameFn)TBHookClass([UIImage class], @"imageWithContentsOfFile:",
+                                                     (IMP)tb_imageWithFile, "UIImage.imageWithContentsOfFile");
+            o_imageNamedInBundle = (ImgNameBundleFn)TBHookClass([UIImage class], @"imageNamed:inBundle:",
+                                                                (IMP)tb_imageNamedInBundle, "UIImage.imageNamed:inBundle");
+            o_imageNamedInBundleTrait = (ImgNameBundleTraitFn)TBHookClass([UIImage class],
+                                                                @"imageNamed:inBundle:compatibleWithTraitCollection:",
+                                                                (IMP)tb_imageNamedInBundleTrait,
+                                                                "UIImage.imageNamed:inBundle:trait");
+            o_pathForRes = (BundlePathFn)TBHookClass([NSBundle class], @"pathForResource:ofType:",
+                                                     (IMP)tb_pathForRes, "NSBundle.pathForResource");
+            o_pathForResDir = (BundlePathDirFn)TBHookClass([NSBundle class], @"pathForResource:ofType:inDirectory:",
+                                                           (IMP)tb_pathForResDir, "NSBundle.pathForResource:inDirectory");
+        }
         o_appIcon = (AppIconFn)TBHookClass([UIImage class], @"_applicationIconImageForBundleIdentifier:format:",
                                            (IMP)tb_appIconImageForBID, "应用图标");
         o_appIconScale = (AppIconScaleFn)TBHookClass([UIImage class], @"_applicationIconImageForBundleIdentifier:format:scale:",
@@ -4790,8 +4810,10 @@ static void TBInstall(void) {
     }
 
     // 日历专用提供者：系统在原生提供者里生成星期和日期。
-    TBInstallCalendarProviderHooks();
-    TBDiagProbeOnce();
+    if (isSpringBoard) {
+        TBInstallCalendarProviderHooks();
+        TBDiagProbeOnce();
+    }
 
     // ★★★ 通知中心图标：0.15.89 起永久封存。
     //   照 SystemX 1.5-8 的 NCBadgedIconView 五连 hook（init×2/set×2/layout）实测：
@@ -5402,8 +5424,15 @@ static void TBMain(void) {
     // 心跳只在负责图标缓存的进程（SpringBoard）里跑，避免多进程反复改日志时间戳
     // 延迟重试：IconServices / ShareSheet 等框架是懒加载的，
     // 构造器执行时可能还没载入，导致对应 hook 一辈子装不上。
-    for (int i = 1; i <= 10; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 1.0 * NSEC_PER_SEC)),
+    if (gIsPrimary) {
+        for (int i = 1; i <= 10; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                TBInstall();
+            });
+        }
+    } else {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             TBInstall();
         });

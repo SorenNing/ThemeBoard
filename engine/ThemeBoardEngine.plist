@@ -13,10 +13,6 @@
 			<string>sharingd</string>
 			<string>AppPredictionWidget</string>
 		</array>
-		<key>Bundles</key>
-		<array>
-			<string>com.apple.UIKit</string>
-		</array>
 	</dict>
 </dict>
 </plist>
