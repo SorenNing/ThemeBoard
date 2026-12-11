@@ -1,4 +1,4 @@
 #import <UIKit/UIKit.h>
 
-@interface TBRootController : UIViewController
+@interface TBRootController : UITabBarController
 @end
