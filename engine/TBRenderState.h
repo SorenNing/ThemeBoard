@@ -25,6 +25,8 @@
     BOOL shadowParamsChecked, shadowOn;
     double shadowStrength;
     BOOL clockFaceChecked, clockFaceMissing;
+    BOOL themeDirChecked;
+    NSString *cachedThemeDir;
 }
 - (instancetype)initWithPreferences:(NSDictionary *)values generation:(NSUInteger)seq;
 @end

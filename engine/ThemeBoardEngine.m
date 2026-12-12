@@ -198,24 +198,36 @@ static NSArray<NSString *> *TBRoots(void) {
 
 static NSString *TBThemeDir(NSString *name) {
     if (!name.length) return nil;
+    TBThemeRenderState *state = TBCurrentRenderState();
+    NSString *active = state->preferences[kActiveTheme];
+    if ([active isKindOfClass:[NSString class]] && [active isEqualToString:name] && state->themeDirChecked) {
+        return state->cachedThemeDir;
+    }
     NSFileManager *fm = [NSFileManager defaultManager];
     NSArray *names = @[ name, [name stringByAppendingString:@".theme"] ];
+    NSString *found = nil;
     for (NSString *root in TBRoots()) {
         for (NSString *n in names) {
             NSString *p = [root stringByAppendingPathComponent:n];
             BOOL isDir = NO;
-            if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) return p;
+            if ([fm fileExistsAtPath:p isDirectory:&isDir] && isDir) { found = p; break; }
         }
+        if (found) break;
         // 再退一步：扫描该根目录，做包含匹配（大小写/空格差异也能命中）
         for (NSString *item in [fm contentsOfDirectoryAtPath:root error:NULL]) {
             BOOL isDir = NO;
             NSString *p = [root stringByAppendingPathComponent:item];
             if (![fm fileExistsAtPath:p isDirectory:&isDir] || !isDir) continue;
             NSString *base = [item hasSuffix:@".theme"] ? [item substringToIndex:item.length - 6] : item;
-            if ([base caseInsensitiveCompare:name] == NSOrderedSame) return p;
+            if ([base caseInsensitiveCompare:name] == NSOrderedSame) { found = p; break; }
         }
+        if (found) break;
     }
-    return nil;
+    if ([active isKindOfClass:[NSString class]] && [active isEqualToString:name]) {
+        state->cachedThemeDir = [found copy];
+        state->themeDirChecked = YES;
+    }
+    return found;
 }
 
 static NSString *TBStripName(NSString *file) {
@@ -5058,16 +5070,10 @@ static void TBInstall(void) {
             }
             if (ncc && TBHasMethod(ncc, @"icons"))
                 o_ncIcons = (id (*)(id, SEL))TBHook(ncc, @"icons", (IMP)tb_ncIcons, "NC 图标(数据层)");
-            // NC 视图层：只挂容器，小图标在其徽标子视图中查找。
             Class reqCls = NSClassFromString(@"NCNotificationRequest");
             if (reqCls && TBHasMethod(reqCls, @"content"))
                 o_ncRequestContent = (id (*)(id, SEL))TBHook(reqCls, @"content", (IMP)tb_ncRequestContent, "NC request.content");
-            Class ncsCls = NSClassFromString(@"NCNotificationSeamlessContentView");
-            if (ncsCls && TBHasMethod(ncsCls, @"layoutSubviews"))
-                o_ncsLayout = (void (*)(id, SEL))TBHook(ncsCls, @"layoutSubviews", (IMP)tb_ncsLayout, "NC 内容视图");
-            Class ncbCls = NSClassFromString(@"NCBadgedIconView");
-            if (ncbCls && TBHasMethod(ncbCls, @"layoutSubviews"))
-                o_ncbLayout = (void (*)(id, SEL))TBHook(ncbCls, @"layoutSubviews", (IMP)tb_ncbLayout, "NC 图标视图");
+            // 通知中心视图层 layoutSubviews 钩子在 iOS 17.x 无效且消耗 SpringBoard 布局性能，不再挂接。
         }
     }
 
