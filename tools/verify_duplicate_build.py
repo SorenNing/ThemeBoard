@@ -64,7 +64,7 @@ def main():
  for path in packages:
   members=ar(path);control=tarfiles(members['control.tar.gz'])['control'].decode()
   fields=dict(line.split(': ',1) for line in control.splitlines() if ': ' in line)
-  assert fields['Version']=='1.54' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
+  assert fields['Version']=='1.55' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
   assert fields['Maintainer']==fields['Author']=='Ning'
   kind='engine' if fields['Package'].endswith('.engine') else 'app'
   variant=fields['Architecture']
@@ -82,12 +82,12 @@ def main():
   if kind=='app':
    app='var/jb/Applications/ThemeBoard.app/'
    info=plistlib.loads(files[app+'Info.plist'])
-   assert info['CFBundleShortVersionString']=='1.54' and info['CFBundleIdentifier']=='com.ning.themeboard'
+   assert info['CFBundleShortVersionString']=='1.55' and info['CFBundleIdentifier']=='com.ning.themeboard'
    assert info['MinimumOSVersion']=='15.0'
    ent=programs[app+'ThemeBoard']['entitlements']
    for key in ['platform-application','com.apple.private.security.storage.MobileDocuments','com.apple.private.security.storage.AppDataContainers','com.apple.private.skip-library-validation']:
     assert ent.get(key) is True,key
-   assert files[app+'Engine/version.txt'].strip()==b'1.54'
+   assert files[app+'Engine/version.txt'].strip()==b'1.55'
    assert b'DarkIconBackground' not in files[app+'ThemeBoard']
    for forbidden_ui in (b'buildDock', b'tb_dockPan:', b'tb_animatePillFromTab:'):
     assert forbidden_ui not in files[app+'ThemeBoard'], forbidden_ui
@@ -111,7 +111,7 @@ def main():
   app_files=payloads[(variant,'app')];engine_files=payloads[(variant,'engine')]
   assert not set(app_files)&set(engine_files),'app-engine file collision'
   assert app_files['var/jb/Applications/ThemeBoard.app/Engine/ThemeBoardEngine.dylib']==engine_files['var/jb/Library/MobileSubstrate/DynamicLibraries/ThemeBoardEngine.dylib']
- result={'passed':True,'version':'1.54','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'file_ownership_overlap':0,'note':'1.50-compatible var/jb layout; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
+ result={'passed':True,'version':'1.55','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'file_ownership_overlap':0,'note':'1.50-compatible var/jb layout; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
  dest.parent.mkdir(parents=True,exist_ok=True);dest.write_text(json.dumps(result,ensure_ascii=False,indent=2))
  print(json.dumps({'passed':True,'packages':[{k:p[k] for k in ['name','bytes','sha256']} for p in rows]},ensure_ascii=False))
 if __name__=='__main__':main()

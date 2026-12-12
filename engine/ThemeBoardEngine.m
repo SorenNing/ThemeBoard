@@ -1933,7 +1933,8 @@ static UIImage *TBServeReadSide(id cache, id icon) {
     if (!TBEnabled() || TBSafeMode() || !TBApplyIconForDesktop()) return nil;
     @try {
         NSString *bid = TBBIDFromIcon(icon);
-        if (!bid.length || [bid isEqualToString:@"com.apple.mobilecal"]) return nil;
+        if (!bid.length || [bid isEqualToString:@"com.apple.mobilecal"] ||
+            [bid isEqualToString:@"com.apple.mobiletimer"]) return nil;
         UIImage *base = TBImageForBundle(bid);
         if (!base) return nil;                 // 主题没覆盖 → 交给系统直通（写端已管全局效果）
         UIImage *out = TBFitCached(base, TBInfoOfCache(cache), bid);
@@ -2000,7 +2001,9 @@ static id tb_cacheImageForIcon(id self, SEL _cmd, id image, id icon) {
     @try {
         NSString *bid = TBBIDFromIcon(icon);
         if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.in", icon, _cmd, image, nil, NSStringFromClass([self class]));
-        if (bid.length && TBApplyIconForDesktop() && !TBSafeMode()) {
+        if (bid.length && ![bid isEqualToString:@"com.apple.mobiletimer"] &&
+            ![bid isEqualToString:@"com.apple.mobilecal"] &&
+            TBApplyIconForDesktop() && !TBSafeMode()) {
             UIImage *base = TBImageForBundle(bid);
             UIImage *mine = base ? (TBFitCached(base, TBInfoOfCache(self), bid) ?: base) : nil;
             if (mine) {
@@ -2039,7 +2042,9 @@ static id tb_cacheImageForIconApp(id self, SEL _cmd, id image, id icon, id appea
     @try {
         NSString *bid = TBBIDFromIcon(icon);
         if (TBDiagDynamicBID(bid)) TBDiagEmit(@"cache.in", icon, _cmd, image, nil, NSStringFromClass([self class]));
-        if (bid.length && TBApplyIconForDesktop() && !TBSafeMode()) {
+        if (bid.length && ![bid isEqualToString:@"com.apple.mobiletimer"] &&
+            ![bid isEqualToString:@"com.apple.mobilecal"] &&
+            TBApplyIconForDesktop() && !TBSafeMode()) {
             UIImage *base = TBImageForBundle(bid);
             UIImage *mine = base ? (TBFitCached(base, TBInfoOfCache(self), bid) ?: base) : nil;
             if (mine) {
@@ -2331,7 +2336,8 @@ static void tb_resetImageOnIconView(id self, SEL _cmd, id icon) {
     if (TBEnabled() && !TBSafeMode()) {
         @try {
             NSString *bid = TBBIDFromIcon(icon);
-            if (bid) {
+            if (bid && ![bid isEqualToString:@"com.apple.mobiletimer"] &&
+                ![bid isEqualToString:@"com.apple.mobilecal"]) {
                 UIImage *img = TBImageForBundle(bid);
                 if (img && o_setImageOnIconView) {
                     o_setImageOnIconView(self, NSSelectorFromString(@"setImage:"), img);
@@ -2349,6 +2355,8 @@ static char kTBAppliedImageKey;
 static char kTBAppliedSourceKey;
 static char kTBOverrideImageKey;
 static char kTBOverrideIconKey;
+static char kTBLayoutDoneGenKey;
+static char kTBLayoutDoneIconKey;
 static char kTBCrossfadeProxyKey;
 static char kTBCrossfadeOwnerKey;
 static int gHealDepth = 0;
@@ -2756,20 +2764,34 @@ static void TBHealAllIconViews(void) {
 static __weak UIView *gLastClockView;   // 最近一次看到的时钟视图
 
 static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
-    TB_RENDER_SCOPE();
     if (o_iconViewLayout) o_iconViewLayout(self, _cmd);
+    TB_RENDER_SCOPE();
     if (!TBApplyIconForDesktop() || TBSafeMode() || !TBEnabled()) return;
 
     // ★ 0.18.20（换路·第一步）：优先用系统自带的「覆盖图」入口 —— 装上就生效、优先级最高，
     //   不再靠事后改 CALayer.contents。方法不存在时退回原来的做法。
     @try {
+        TBThemeRenderState *state = TBCurrentRenderState();
+        SEL iconSel = NSSelectorFromString(@"icon");
+        id icon = [self respondsToSelector:iconSel] ? ((id (*)(id, SEL))objc_msgSend)(self, iconSel) : nil;
+        NSValue *iconPtr = icon ? [NSValue valueWithPointer:(__bridge const void *)icon] : nil;
+        NSNumber *doneGen = objc_getAssociatedObject(self, &kTBLayoutDoneGenKey);
+        NSValue *doneIcon = objc_getAssociatedObject(self, &kTBLayoutDoneIconKey);
+        if (doneGen && doneGen.unsignedLongLongValue == (unsigned long long)state->generation &&
+            ((!iconPtr && !doneIcon) || (iconPtr && doneIcon && [doneIcon isEqual:iconPtr]))) {
+            if (state->shadowParamsChecked && state->shadowOn) {
+                TBApplyIconLayerShadow(self, nil);
+            }
+            return;
+        }
         if (!gSeenIconViews) gSeenIconViews = [NSHashTable weakObjectsHashTable];
         [gSeenIconViews addObject:self];
-        id icon = [self valueForKey:@"icon"];
-        UIImage *img = TBThemedForIconObject(icon);
         SEL sSet = NSSelectorFromString(@"setOverrideImage:");
-        if (img && icon && [self respondsToSelector:sSet]) {
-            NSValue *iconPtr = [NSValue valueWithPointer:(__bridge const void *)icon];
+        BOOL supportsOverride = [self respondsToSelector:sSet];
+        UIImage *img = TBThemedForIconObject(icon);
+        if (img && icon && supportsOverride) {
+            objc_setAssociatedObject(self, &kTBLayoutDoneGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (objc_getAssociatedObject(self, &kTBOverrideImageKey) == img &&
                 [objc_getAssociatedObject(self, &kTBOverrideIconKey) isEqual:iconPtr]) {
                 return;
@@ -2793,6 +2815,16 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
             if (cache && [cache respondsToSelector:NSSelectorFromString(@"cacheImage:forIcon:")])
                 ((void (*)(id, SEL, id, id))objc_msgSend)(cache, NSSelectorFromString(@"cacheImage:forIcon:"), img, icon);
             TBLogOnce([@"ovr|" stringByAppendingString:TBBIDFromIcon(icon) ?: @"?"], @"overrideImage 已设");
+            return;
+        }
+        if (supportsOverride) {
+            objc_setAssociatedObject(self, &kTBLayoutDoneGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            BOOL shadowOn = NO;
+            TBShadowLayerParams(&shadowOn, NULL);
+            if (shadowOn || ((UIView *)self).layer.shadowOpacity > 0.0f) {
+                TBApplyIconLayerShadow(self, nil);
+            }
             return;
         }
     } @catch (NSException *e) { }
@@ -2849,10 +2881,13 @@ static id tb_squareContentsIcon(id self, SEL _cmd) {
     if (TBEnabled() && !TBSafeMode() && TBApplyIconForDesktop()) {
         @try {
             NSString *bid = TBBIDFromIcon(self);
-            UIImage *m = bid.length ? TBImageForBundle(bid) : nil;
-            if (m) {
-                TBLogOnce([@"sqc|" stringByAppendingString:bid], @"方形原图接管 %@", bid);
-                return m;
+            if (bid.length && ![bid isEqualToString:@"com.apple.mobiletimer"] &&
+                ![bid isEqualToString:@"com.apple.mobilecal"]) {
+                UIImage *m = TBImageForBundle(bid);
+                if (m) {
+                    TBLogOnce([@"sqc|" stringByAppendingString:bid], @"方形原图接管 %@", bid);
+                    return m;
+                }
             }
         } @catch (NSException *e) { }
     }
@@ -2891,6 +2926,7 @@ static void TBCrossfadeDetach(CALayer *source, CALayer *proxy, float opacity) {
 @property (nonatomic, strong) UIImage *image;
 @property (nonatomic) float nativeOpacity;
 @property (nonatomic) BOOL active;
+@property (nonatomic) BOOL enabledAtPrepare;
 @end
 @implementation TBCrossfadeState
 - (void)restore {
@@ -2961,6 +2997,7 @@ static void TBCrossfadeInstallProxy(id crossfade) {
     TBCrossfadeState *state = [TBCrossfadeState new];
     state.source = source; state.imageView = iv; state.image = image;
     state.nativeOpacity = source.opacity;
+    state.enabledAtPrepare = YES;
     state.proxy = [CALayer layer];
     owners = [NSHashTable weakObjectsHashTable]; [owners addObject:state];
     objc_setAssociatedObject(source, &kTBCrossfadeOwnerKey, owners, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2996,16 +3033,17 @@ static void tb_crossfadePrepare(id self, SEL _cmd) {
 }
 static void tb_crossfadeFade(id self, SEL _cmd, CGFloat fraction) {
     if (![NSThread isMainThread] || gCrossfadeDepth) { if (o_crossfadeFade) o_crossfadeFade(self, _cmd, fraction); return; }
+    TBCrossfadeState *state = objc_getAssociatedObject(self, &kTBCrossfadeProxyKey);
+    if (!state || !state.active) {
+        if (o_crossfadeFade) o_crossfadeFade(self, _cmd, fraction);
+        return;
+    }
     gCrossfadeDepth++;
     @try {
-        TBCrossfadeState *state = objc_getAssociatedObject(self, &kTBCrossfadeProxyKey);
         @try {
-            BOOL valid = state.active &&
-                state.imageView == TBCrossfadeImageView(self) &&
-                TBEnabled() && !TBSafeMode();
-            if (state && !valid) { TBCrossfadeRestore(self); state = nil; }
-            // 原实现每次看到的都是上次的原生透明度，不能把我们写入的 0 当作下一帧输入。
-            if (state.active) { [CATransaction begin]; [CATransaction setDisableActions:YES]; state.source.opacity = state.nativeOpacity; [CATransaction commit]; }
+            BOOL valid = state.enabledAtPrepare && (state.imageView == TBCrossfadeImageView(self));
+            if (!valid) { TBCrossfadeRestore(self); state = nil; }
+            else { [CATransaction begin]; [CATransaction setDisableActions:YES]; state.source.opacity = state.nativeOpacity; [CATransaction commit]; }
         } @catch (NSException *e) { TBCrossfadeRestore(self); state = nil; }
         if (o_crossfadeFade) o_crossfadeFade(self, _cmd, fraction);
         if (!state.active) return;
@@ -3113,6 +3151,8 @@ static void tb_setIconAnimated(id self, SEL _cmd, id icon, BOOL animated) {
     if (!TBApplyIconForDesktop() || TBSafeMode() || !TBEnabled()) return;
     @try {
         NSString *bid = TBBIDFromIcon(icon);
+        if ([bid isEqualToString:@"com.apple.mobiletimer"] ||
+            [bid isEqualToString:@"com.apple.mobilecal"]) return;
         UIImage *theme = TBImageForBundle(bid);
         if (!theme) return;
         TBLogOnce([@"reapply|" stringByAppendingString:bid ?: @"?"], @"reapply %@", bid);
@@ -3656,19 +3696,28 @@ static UIImage *TBCalendarTextOverlay(UIImage *native, TBInfo info) {
 
 static UIImage *TBClockThemedNamedResource(NSString *name, UIImage *sys) {
     TB_RENDER_SCOPE();
+    TBThemeRenderState *state = TBCurrentRenderState();
+    if (state->clockFaceChecked && state->clockFaceMissing && [name hasPrefix:@"ClockIconBackground"]) return nil;
+    CGSize want = (sys && sys.size.width >= 2 && sys.size.height >= 2) ? sys.size : CGSizeZero;
+    CGFloat scale = (sys && sys.scale > 0) ? sys.scale : 3.0;
+    NSString *ck = nil;
+    if ([name hasPrefix:@"ClockIconBackground"]) {
+        ck = [NSString stringWithFormat:@"res|%@|%@|%.0fx%.0f|%.1f",
+              TBActiveTheme() ?: @"", name, want.width, want.height, scale];
+        id cached = [gClockFaceCache objectForKey:ck];
+        if (cached == (id)[NSNull null]) return nil;
+        if ([cached isKindOfClass:[UIImage class]]) return (UIImage *)cached;
+    }
     UIImage *raw = TBResourceImage(name);
-    if (!raw) return nil;
+    if (!raw) {
+        if (ck) [gClockFaceCache setObject:[NSNull null] forKey:ck];
+        return nil;
+    }
     if (![name hasPrefix:@"ClockIconBackground"]) {
         return TBMatchSystemGeometry(raw, sys);
     }
-    CGSize want = (sys && sys.size.width >= 2 && sys.size.height >= 2) ? sys.size : raw.size;
-    CGFloat scale = (sys && sys.scale > 0) ? sys.scale : (raw.scale > 0 ? raw.scale : 3.0);
-    NSString *ck = [NSString stringWithFormat:@"res|%@|%@|%.0fx%.0f|%.1f",
-                    TBActiveTheme() ?: @"", name, want.width, want.height, scale];
-    UIImage *cached = [gClockFaceCache objectForKey:ck];
-    if (cached) return cached;
     UIImage *img = TBClockRoundedFace(TBMatchSystemGeometry(raw, sys));
-    if (img) [gClockFaceCache setObject:img forKey:ck];
+    if (ck) [gClockFaceCache setObject:img ?: (id)[NSNull null] forKey:ck];
     return img;
 }
 
@@ -4576,9 +4625,14 @@ static BOOL gDoneClock = NO;
 static ContentsImgFn o_contentsImageLive, o_squareContentsImageLive;
 static BOOL sInClockContents = NO;   // 防自调用（hook 装错层会无限递归）
 
+static char kTBClockFaceViewKey;
+static char kTBClockFaceGenKey;
+static char kTBClockFaceSizeKey;
+
 static BOOL TBIsClockView(id v) {
-    NSString *cls = NSStringFromClass([v class]);
-    return [cls rangeOfString:@"Clock"].location != NSNotFound;
+    if (!v) return NO;
+    const char *cname = object_getClassName(v);
+    return cname && strstr(cname, "Clock") != NULL;
 }
 
 /// 按视图当前尺寸把主题表盘做成对应像素尺寸的图
@@ -4612,35 +4666,65 @@ static void TBClockClearMappedContents(UIView *v, BOOL clearLayer) {
 
 static UIImage *TBClockMaterialFace(UIView *v) {
     TB_RENDER_SCOPE();
-    if (!v || !TBEnabled() || TBSafeMode()) return nil;
+    if (!v || !TBEnabled() || TBSafeMode() || !TBApplyIconForDesktop()) return nil;
+    TBThemeRenderState *state = TBCurrentRenderState();
+    if (state->clockFaceChecked && state->clockFaceMissing) return nil;
     CGFloat w = round(v.bounds.size.width);
     CGFloat h = round(v.bounds.size.height);
     if (w < 1 || h < 1) { w = 64; h = 64; }
+    NSNumber *cachedGen = objc_getAssociatedObject(v, &kTBClockFaceGenKey);
+    NSValue *cachedSize = objc_getAssociatedObject(v, &kTBClockFaceSizeKey);
+    if (cachedGen && cachedGen.unsignedLongLongValue == (unsigned long long)state->generation &&
+        cachedSize && CGSizeEqualToSize(cachedSize.CGSizeValue, CGSizeMake(w, h))) {
+        id viewCached = objc_getAssociatedObject(v, &kTBClockFaceViewKey);
+        return [viewCached isKindOfClass:[UIImage class]] ? (UIImage *)viewCached : nil;
+    }
     CGFloat sc = [UIScreen mainScreen].scale;
     if (sc < 0.5) sc = 3.0;
     NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f|%.1f", TBActiveTheme() ?: @"", w, h, sc];
     id ready = [gClockFaceCache objectForKey:key];
-    if (ready == (id)[NSNull null]) return nil;
-    if ([ready isKindOfClass:[UIImage class]]) return (UIImage *)ready;
+    if (ready == (id)[NSNull null]) {
+        objc_setAssociatedObject(v, &kTBClockFaceGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceSizeKey, [NSValue valueWithCGSize:CGSizeMake(w, h)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return nil;
+    }
+    if ([ready isKindOfClass:[UIImage class]]) {
+        objc_setAssociatedObject(v, &kTBClockFaceGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceSizeKey, [NSValue valueWithCGSize:CGSizeMake(w, h)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceViewKey, ready, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return (UIImage *)ready;
+    }
     UIImage *face = TBResourceImage(@"ClockIconBackgroundSquare");
     if (!face) {
+        state->clockFaceChecked = YES;
+        state->clockFaceMissing = YES;
         [gClockFaceCache setObject:[NSNull null] forKey:key];
         return nil;
     }
+    state->clockFaceChecked = YES;
+    state->clockFaceMissing = NO;
     TBInfo info;
     info.size = CGSizeMake(w, h);
     info.scale = sc;
     info.ratio = 0;
     UIImage *out = TBClockRoundedFace(TBFitImage(face, info));
-    if (out) [gClockFaceCache setObject:out forKey:key];
-    else [gClockFaceCache setObject:[NSNull null] forKey:key];
+    if (out) {
+        [gClockFaceCache setObject:out forKey:key];
+        objc_setAssociatedObject(v, &kTBClockFaceGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceSizeKey, [NSValue valueWithCGSize:CGSizeMake(w, h)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(v, &kTBClockFaceViewKey, out, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else {
+        [gClockFaceCache setObject:[NSNull null] forKey:key];
+    }
     return out;
 }
 
 static id tb_clockContentsImage(id self, SEL _cmd) {
-    TB_RENDER_SCOPE();
-    TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, sInClockContents ? @"shared guard=1" : @"shared guard=0");
-    if (!sInClockContents && TBIsClockView(self)) {
+    if (sInClockContents) return nil;                 // 逃出递归
+    if (TBIsClockView(self)) {
+        TB_RENDER_SCOPE();
+        TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, @"shared guard=0");
         UIImage *face = TBClockMaterialFace((UIView *)self);
         if (face) {
             TBDiagEmit(@"clock.theme", self, _cmd, face, nil, @"material face");
@@ -4649,7 +4733,6 @@ static id tb_clockContentsImage(id self, SEL _cmd) {
             return face;
         }
     }
-    if (sInClockContents) return nil;                 // 逃出递归
     if (!o_contentsImageLive) return nil;
     sInClockContents = YES;
     id r = o_contentsImageLive(self, _cmd);
@@ -4659,13 +4742,13 @@ static id tb_clockContentsImage(id self, SEL _cmd) {
 }
 
 static id tb_clockSquareContentsImage(id self, SEL _cmd) {
-    TB_RENDER_SCOPE();
-    TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, sInClockContents ? @"shared guard=1" : @"shared guard=0");
-    if (!sInClockContents && TBIsClockView(self)) {
+    if (sInClockContents) return nil;
+    if (TBIsClockView(self)) {
+        TB_RENDER_SCOPE();
+        TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, @"shared guard=0");
         UIImage *face = TBClockMaterialFace((UIView *)self);
         if (face) { TBDiagEmit(@"clock.theme", self, _cmd, face, nil, @"material face"); return face; }
     }
-    if (sInClockContents) return nil;
     if (!o_squareContentsImageLive) return nil;
     sInClockContents = YES;
     id r = o_squareContentsImageLive(self, _cmd);

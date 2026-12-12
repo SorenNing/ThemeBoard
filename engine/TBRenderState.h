@@ -24,6 +24,7 @@
     BOOL globalMaskSigChecked;
     BOOL shadowParamsChecked, shadowOn;
     double shadowStrength;
+    BOOL clockFaceChecked, clockFaceMissing;
 }
 - (instancetype)initWithPreferences:(NSDictionary *)values generation:(NSUInteger)seq;
 @end
