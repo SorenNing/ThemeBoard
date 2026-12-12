@@ -59,38 +59,41 @@ def macho(b,expected):
 def main():
  dist=Path(sys.argv[1]) if len(sys.argv)>1 else ROOT/'dist'
  dest=Path(sys.argv[2]) if len(sys.argv)>2 else ROOT/'build/verification.json'
- packages=sorted(dist.glob('*.deb'));assert len(packages)==4,packages
- rows=[];payloads={};all_ownership=[]
+ packages=sorted(dist.glob('*.deb'));assert len(packages)==2,packages
+ rows=[];payloads={}
  for path in packages:
   members=ar(path);control=tarfiles(members['control.tar.gz'])['control'].decode()
   fields=dict(line.split(': ',1) for line in control.splitlines() if ': ' in line)
-  assert fields['Version']=='1.55' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
+  assert fields['Version']=='1.56' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
+  assert fields['Package']=='com.ning.themeboard'
+  assert 'mobilesubstrate' in fields.get('Depends','')
+  for rel in ('Conflicts','Replaces','Provides'):
+   assert 'com.ning.themeboard.engine' in fields.get(rel,''),rel
   assert fields['Maintainer']==fields['Author']=='Ning'
-  kind='engine' if fields['Package'].endswith('.engine') else 'app'
   variant=fields['Architecture']
-  key=(variant,kind)
-  files=tarfiles(members['data.tar.gz']);payloads[key]=files
+  files=tarfiles(members['data.tar.gz']);payloads[variant]=files
   assert all(k.startswith('var/jb/') for k in files),list(files)[:5]
-  all_ownership.append((variant,kind,set(files)))
   programs={}
   for name,b in files.items():
    if b[:4]==b'\xcf\xfa\xed\xfe':
     expected=0x80000002 if name.endswith('.dylib') and variant=='iphoneos-arm64e' else 0
     programs[name]=macho(b,expected)
-  assert len(programs)==(2 if kind=='app' else 1),(kind,list(programs))
-  row={'name':path.name,'bytes':path.stat().st_size,'sha256':digest(path.read_bytes()),'fields':fields,'payload_files':len(files),'machos':programs}
-  if kind=='app':
-   app='var/jb/Applications/ThemeBoard.app/'
-   info=plistlib.loads(files[app+'Info.plist'])
-   assert info['CFBundleShortVersionString']=='1.55' and info['CFBundleIdentifier']=='com.ning.themeboard'
-   assert info['MinimumOSVersion']=='15.0'
-   ent=programs[app+'ThemeBoard']['entitlements']
-   for key in ['platform-application','com.apple.private.security.storage.MobileDocuments','com.apple.private.security.storage.AppDataContainers','com.apple.private.skip-library-validation']:
-    assert ent.get(key) is True,key
-   assert files[app+'Engine/version.txt'].strip()==b'1.55'
-   assert b'DarkIconBackground' not in files[app+'ThemeBoard']
-   for forbidden_ui in (b'buildDock', b'tb_dockPan:', b'tb_animatePillFromTab:'):
-    assert forbidden_ui not in files[app+'ThemeBoard'], forbidden_ui
+  assert len(programs)==3,list(programs)
+  app='var/jb/Applications/ThemeBoard.app/'
+  dyn='var/jb/Library/MobileSubstrate/DynamicLibraries/'
+  assert (dyn+'ThemeBoardEngine.dylib') in files and (dyn+'ThemeBoardEngine.plist') in files
+  assert files[app+'Engine/ThemeBoardEngine.dylib']==files[dyn+'ThemeBoardEngine.dylib']
+  assert files[app+'Engine/ThemeBoardEngine.plist']==files[dyn+'ThemeBoardEngine.plist']
+  info=plistlib.loads(files[app+'Info.plist'])
+  assert info['CFBundleShortVersionString']=='1.56' and info['CFBundleIdentifier']=='com.ning.themeboard'
+  assert info['MinimumOSVersion']=='15.0'
+  ent=programs[app+'ThemeBoard']['entitlements']
+  for key in ['platform-application','com.apple.private.security.storage.MobileDocuments','com.apple.private.security.storage.AppDataContainers','com.apple.private.skip-library-validation']:
+   assert ent.get(key) is True,key
+  assert files[app+'Engine/version.txt'].strip()==b'1.56'
+  assert b'DarkIconBackground' not in files[app+'ThemeBoard']
+  for forbidden_ui in (b'buildDock', b'tb_dockPan:', b'tb_animatePillFromTab:'):
+   assert forbidden_ui not in files[app+'ThemeBoard'], forbidden_ui
   for name,b in files.items():
    if name.endswith('ThemeBoardEngine.plist'):
     assert b'Preferences' not in b and b'com.apple.UIKit' not in b
@@ -103,15 +106,12 @@ def main():
     with tarfile.open(fileobj=io.BytesIO(members['data.tar.gz']),mode='r:gz') as tar:tar.extractall(tmp,filter='data')
     for name in programs:
      subprocess.run(['codesign','--verify','--strict','--all-architectures',str(Path(tmp)/name)],check=True)
-    if kind=='app':
-     subprocess.run(['codesign','--verify','--deep','--strict','--all-architectures',str(Path(tmp)/'var/jb/Applications/ThemeBoard.app')],check=True)
-   row['macos_final_package_signatures']=True
+    subprocess.run(['codesign','--verify','--deep','--strict','--all-architectures',str(Path(tmp)/'var/jb/Applications/ThemeBoard.app')],check=True)
+   row={'name':path.name,'bytes':path.stat().st_size,'sha256':digest(path.read_bytes()),'fields':fields,'payload_files':len(files),'machos':programs,'macos_final_package_signatures':True}
+  else:
+   row={'name':path.name,'bytes':path.stat().st_size,'sha256':digest(path.read_bytes()),'fields':fields,'payload_files':len(files),'machos':programs}
   rows.append(row)
- for variant in ('iphoneos-arm64','iphoneos-arm64e'):
-  app_files=payloads[(variant,'app')];engine_files=payloads[(variant,'engine')]
-  assert not set(app_files)&set(engine_files),'app-engine file collision'
-  assert app_files['var/jb/Applications/ThemeBoard.app/Engine/ThemeBoardEngine.dylib']==engine_files['var/jb/Library/MobileSubstrate/DynamicLibraries/ThemeBoardEngine.dylib']
- result={'passed':True,'version':'1.55','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'file_ownership_overlap':0,'note':'1.50-compatible var/jb layout; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
+ result={'passed':True,'version':'1.56','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'unified_single_package':True,'note':'1.50-compatible var/jb layout; unified App+Engine single package; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
  dest.parent.mkdir(parents=True,exist_ok=True);dest.write_text(json.dumps(result,ensure_ascii=False,indent=2))
  print(json.dumps({'passed':True,'packages':[{k:p[k] for k in ['name','bytes','sha256']} for p in rows]},ensure_ascii=False))
 if __name__=='__main__':main()

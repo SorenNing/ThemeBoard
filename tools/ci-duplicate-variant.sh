@@ -65,11 +65,11 @@ if compgen -G "engine/*.m" > /dev/null; then
         -o "$OUT/engine/ThemeBoardEngine.dylib" "${EOBJS[@]}"
   codesign --force --sign - "$OUT/engine/ThemeBoardEngine.dylib"
   file "$OUT/engine/ThemeBoardEngine.dylib"
-  # 同时放进 App 包，供 App 内「自装引擎」使用
+  # 同时放进 App 包，供 App 内状态展示/兼容使用
   mkdir -p "$APP/Engine"
   cp "$OUT/engine/ThemeBoardEngine.dylib" "$APP/Engine/"
   cp engine/ThemeBoardEngine.plist "$APP/Engine/"
-  awk '/^Version:/{print $2}' control.engine > "$APP/Engine/version.txt"
+  echo "$VER" > "$APP/Engine/version.txt"
   ENGINE_BUILT=1
 fi
 
@@ -77,7 +77,7 @@ codesign --force --sign - --entitlements tools/entitlements.plist "$APP"
 codesign --verify --deep --strict --all-architectures "$APP"
 codesign --verify --strict --all-architectures "$OUT/engine/ThemeBoardEngine.dylib"
 
-# ---------- 打包 ----------
+# ---------- 打包（App + 引擎合并单包）----------
 STAGE="$OUT/stage"
 mkdir -p "$STAGE/var/jb/Applications" "$STAGE/DEBIAN"
 cp -R "$APP" "$STAGE/var/jb/Applications/"
@@ -85,15 +85,10 @@ if [ -d demo-themes ]; then
   mkdir -p "$STAGE/var/jb/Library/Themes"
   cp -R demo-themes/*.theme "$STAGE/var/jb/Library/Themes/" 2>/dev/null || true
 fi
-# 引擎单独打包，避免装 App 时触发 SpringBoard 重载
-ESTAGE="$OUT/estage"
 if [ "$ENGINE_BUILT" = "1" ]; then
-  mkdir -p "$ESTAGE/var/jb/Library/MobileSubstrate/DynamicLibraries" "$ESTAGE/DEBIAN"
-  cp "$OUT/engine/ThemeBoardEngine.dylib" "$ESTAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/"
-  cp engine/ThemeBoardEngine.plist "$ESTAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/" 2>/dev/null || true
-  sed "s/^Architecture:.*/Architecture: $ARCH/" control.engine > "$ESTAGE/DEBIAN/control"
-  printf '#!/bin/sh\nexit 0\n' > "$ESTAGE/DEBIAN/postinst"
-  chmod 755 "$ESTAGE/DEBIAN/postinst"
+  mkdir -p "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries"
+  cp "$OUT/engine/ThemeBoardEngine.dylib" "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/"
+  cp engine/ThemeBoardEngine.plist "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/" 2>/dev/null || true
 fi
 sed "s/^Architecture:.*/Architecture: $ARCH/" control > "$STAGE/DEBIAN/control"
 cp postinst "$STAGE/DEBIAN/postinst"
@@ -107,18 +102,6 @@ rm -f "$DEB"
 ( cd "$STAGE/DEBIAN" && tar --no-mac-metadata -czf "$OUT/control.tar.gz" ./control ./postinst ./postrm )
 echo "2.0" > "$OUT/debian-binary"
 python3 "$ROOT/tools/mkdeb.py" "$ROOT/$DEB" "$OUT"
-
-if [ "$ENGINE_BUILT" = "1" ]; then
-  EV=$(awk '/^Version:/{print $2}' control.engine)
-  EDEB="dist/com.ning.themeboard.engine_${EV}_${ARCH}.deb"
-  rm -f "$EDEB"
-  EWORK="$OUT/edeb"; rm -rf "$EWORK"; mkdir -p "$EWORK"
-  ( cd "$ESTAGE" && tar --no-mac-metadata -czf "$EWORK/data.tar.gz" ./var )
-  ( cd "$ESTAGE/DEBIAN" && tar --no-mac-metadata -czf "$EWORK/control.tar.gz" ./control ./postinst )
-  echo "2.0" > "$EWORK/debian-binary"
-  python3 "$ROOT/tools/mkdeb.py" "$ROOT/$EDEB" "$EWORK"
-  ls -l "$EDEB"
-fi
 
 ls -l "$DEB"
 echo "== SHA256"; shasum -a 256 "$DEB" dist/*.deb
