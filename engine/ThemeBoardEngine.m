@@ -39,6 +39,9 @@ static NSUInteger gServe;
 
 static BOOL gTBHasBundleResources = NO;
 static BOOL gTBLayoutHookActive = NO;
+static BOOL gTBHasThemeFast = NO;
+static BOOL gTBBadgeHookActive = NO;
+static BOOL gTBHasClockFace = NO;
 static BOOL gTBLogActive = NO;
 static void TBSyncFastFlags(void);
 
@@ -171,10 +174,13 @@ static void TBSyncFastFlags(void) {
     TBSyncDiagFlag();
     TBThemeRenderState *st = TBCurrentRenderState();
     BOOL active = st->fastEnabled && !st->fastSafeMode;
+    gTBHasThemeFast = active && st->fastHasTheme;
+    gTBHasClockFace = gTBHasThemeFast;
     gTBLayoutHookActive = active && (st->fastHasTheme || (st->fastGlobalEffect && st->fastAnyFx));
     BOOL badgeOn = [st->preferences[@"UseThemeBadge"] boolValue] ||
                    ([st->preferences[@"CustomBadgePath"] isKindOfClass:[NSString class]] &&
                     [(NSString *)st->preferences[@"CustomBadgePath"] length] > 0);
+    gTBBadgeHookActive = active && badgeOn;
     gTBHasBundleResources = active && (st->fastHasTheme || badgeOn);
 }
 
@@ -1656,6 +1662,8 @@ static id (*o_ncIcons)(id, SEL);
 static id (*o_ncRecipeImage)(id, SEL);
 static id tb_ncRecipeImage(id self, SEL _cmd) {
     id r = o_ncRecipeImage ? o_ncRecipeImage(self, _cmd) : nil;
+    if (__builtin_expect(!gTBHasThemeFast, 1)) return r;
+    TB_RENDER_SCOPE();
     @try {
         NSString *bid = nil;
         for (NSString *k in @[ @"applicationIdentifier", @"_applicationIdentifier",
@@ -1678,6 +1686,7 @@ static id (*o_ncRequestContent)(id, SEL);
 
 static id tb_ncRequestContent(id self, SEL _cmd) {
     id c = o_ncRequestContent ? o_ncRequestContent(self, _cmd) : nil;
+    if (__builtin_expect(!gTBHasThemeFast, 1) || !c) return c;
     @try {
         NSString *bid = nil;
         for (NSString *k in @[ @"sectionIdentifier", @"_sectionIdentifier", @"bundleIdentifier",
@@ -1692,9 +1701,9 @@ static id tb_ncRequestContent(id self, SEL _cmd) {
 }
 
 static id tb_ncIcons(id self, SEL _cmd) {
-    TB_RENDER_SCOPE();
     id r = o_ncIcons ? o_ncIcons(self, _cmd) : nil;        // 原实现只调一次
-    if (![r isKindOfClass:[NSArray class]] || ((NSArray *)r).count == 0) return r;
+    if (__builtin_expect(!gTBHasThemeFast, 1) || ![r isKindOfClass:[NSArray class]] || ((NSArray *)r).count == 0) return r;
+    TB_RENDER_SCOPE();
     @try {
         NSString *bid = objc_getAssociatedObject(self, kNCNBidKey);   // ★ 1.38 来自 request 的关联
         for (NSString *k in bid.length ? @[] : @[ @"_applicationIdentifier", @"applicationIdentifier",
@@ -2156,24 +2165,25 @@ static UIImage *TBGlobalEffectImage(UIImage *src, NSString *bid) {
                     maskPath.length ? maskPath : @"-",
                     maskSig];
     NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f", bid, src.size.width, src.size.height];
+    static os_unfair_lock sGlobalCacheLock = OS_UNFAIR_LOCK_INIT;
     UIImage *hit = nil;
-    @synchronized ([UIImage class]) {
-        if (!gGlobalImgCache || ![gGlobalCacheTheme isEqualToString:fp]) {
-            gGlobalImgCache = [NSMutableDictionary dictionary];
-            gGlobalCacheTheme = [fp copy];
-        } else if (gGlobalImgCache.count > 4000) {
-            [gGlobalImgCache removeAllObjects];
-        }
-        hit = gGlobalImgCache[key];
+    os_unfair_lock_lock(&sGlobalCacheLock);
+    if (!gGlobalImgCache || ![gGlobalCacheTheme isEqualToString:fp]) {
+        gGlobalImgCache = [NSMutableDictionary dictionary];
+        gGlobalCacheTheme = [fp copy];
+    } else if (gGlobalImgCache.count > 4000) {
+        [gGlobalImgCache removeAllObjects];
     }
+    hit = gGlobalImgCache[key];
+    os_unfair_lock_unlock(&sGlobalCacheLock);
     if (hit) return hit;
     UIImage *square = TBArtSquareFilled(src);          // 系统图自带圆角 → 先补方角，形状才听我们的
     UIImage *shaped = TBApplyIconShape(square, NO);
     UIImage *out = TBApplyIconEffects(shaped) ?: shaped;
     if (!out) return src;
-    @synchronized ([UIImage class]) {
-        if ([gGlobalCacheTheme isEqualToString:fp]) gGlobalImgCache[key] = out;
-    }
+    os_unfair_lock_lock(&sGlobalCacheLock);
+    if ([gGlobalCacheTheme isEqualToString:fp]) gGlobalImgCache[key] = out;
+    os_unfair_lock_unlock(&sGlobalCacheLock);
     TBLogOnce([@"globalfx|" stringByAppendingString:bid], @"全局效果：%@ 已套形状/特效", bid);
     return out;
 }
@@ -4577,6 +4587,10 @@ static BOOL TBBadgeTreeHasOwner(UIView *root, uintptr_t tag, int depth) {
 }
 
 static void tb_badgeLayout(id self, SEL _cmd) {
+    if (__builtin_expect(!gTBBadgeHookActive && !gBadgeApplied, 1)) {
+        TBBadgeCallOrig(self, _cmd);
+        return;
+    }
     TB_RENDER_SCOPE();
     if (![self isKindOfClass:[UIView class]]) {
         TBBadgeCallOrig(self, _cmd);
@@ -4744,6 +4758,7 @@ static UIImage *TBClockMaterialFace(UIView *v) {
     if (!face) {
         state->clockFaceChecked = YES;
         state->clockFaceMissing = YES;
+        gTBHasClockFace = NO;
         [gClockFaceCache setObject:[NSNull null] forKey:key];
         return nil;
     }
@@ -4767,6 +4782,9 @@ static UIImage *TBClockMaterialFace(UIView *v) {
 
 static id tb_clockContentsImage(id self, SEL _cmd) {
     if (sInClockContents) return nil;                 // 逃出递归
+    if (__builtin_expect(!gTBHasClockFace, 1)) {
+        return o_contentsImageLive ? o_contentsImageLive(self, _cmd) : nil;
+    }
     if (TBIsClockView(self)) {
         TB_RENDER_SCOPE();
         TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, @"shared guard=0");
@@ -4788,6 +4806,9 @@ static id tb_clockContentsImage(id self, SEL _cmd) {
 
 static id tb_clockSquareContentsImage(id self, SEL _cmd) {
     if (sInClockContents) return nil;
+    if (__builtin_expect(!gTBHasClockFace, 1)) {
+        return o_squareContentsImageLive ? o_squareContentsImageLive(self, _cmd) : nil;
+    }
     if (TBIsClockView(self)) {
         TB_RENDER_SCOPE();
         TBDiagEmit(@"clock.enter", self, _cmd, nil, nil, @"shared guard=0");
