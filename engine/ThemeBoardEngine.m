@@ -1918,6 +1918,149 @@ static void tb_ncbLayout(id self, SEL _cmd) {
     } @catch (NSException *e) { }
 }
 
+static const void *kTBNCBadgeThemeImgKey = &kTBNCBadgeThemeImgKey;
+static void (*o_ncbSetBadgeViews)(id, SEL, id);
+static void (*o_ncBadgeSetImage)(id, SEL, id);
+static void (*o_ncBadgeSetBadgedIconView)(id, SEL, id);
+static void (*o_ncsSetSubordinateIcon)(id, SEL, id);
+
+static NSString *TBNCBidFromBadgedIconView(id iconView) {
+    if (!iconView) return nil;
+    NSString *bid = nil;
+    id desc = nil;
+    @try { desc = [iconView valueForKey:@"_badgedIconDescription"]; } @catch (NSException *ed) { desc = nil; }
+    if (desc) {
+        for (NSString *k in @[@"_bundleIdentifier", @"bundleIdentifier", @"_applicationIdentifier"]) {
+            @try {
+                id v = [desc valueForKey:k];
+                if ([v isKindOfClass:[NSString class]] && [(NSString *)v containsString:@"."]) { bid = v; break; }
+            } @catch (NSException *ek) { }
+        }
+    }
+    if (!bid.length && [iconView isKindOfClass:[UIView class]]) bid = TBNCBidFromView((UIView *)iconView);
+    if (!bid.length && [iconView isKindOfClass:[UIView class]]) bid = TBNCBidFromViewController((UIView *)iconView, NULL);
+    return bid;
+}
+
+static void TBNCApplyBadgeThemeImage(UIView *bv, UIImage *th) {
+    if (!bv || !th) return;
+    UIImageView *iv = TBNCFindImageView(bv, 0);
+    if (!iv) return;
+    objc_setAssociatedObject(iv, kTBNCBadgeThemeImgKey, th, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (iv.image != th) {
+        Class badgeCls = NSClassFromString(@"NCImageBrandingBadge");
+        if (o_ncBadgeSetImage && badgeCls && [iv isKindOfClass:badgeCls]) {
+            o_ncBadgeSetImage(iv, @selector(setImage:), th);
+        } else {
+            iv.image = th;
+        }
+    }
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    CGFloat w = CGRectGetWidth(iv.bounds);
+    if (w > 0 && iv.layer.cornerRadius <= 0) {
+        iv.layer.cornerRadius = w * 0.2237;
+        iv.layer.cornerCurve = kCACornerCurveContinuous;
+        iv.layer.masksToBounds = YES;
+    }
+}
+
+static void tb_ncbSetBadgeViews(id self, SEL _cmd, id badgeViews) {
+    if (o_ncbSetBadgeViews) o_ncbSetBadgeViews(self, _cmd, badgeViews);
+    if (__builtin_expect(!gTBHasThemeFast, 1)) return;
+    if (![badgeViews isKindOfClass:[NSArray class]] || ![(NSArray *)badgeViews count]) return;
+    TB_RENDER_SCOPE();
+    @try {
+        NSString *bid = TBNCBidFromBadgedIconView(self);
+        if (!bid.length) return;
+        UIImage *th = TBImageForBundle(bid);
+        if (!th) return;
+        for (UIView *bv in (NSArray *)badgeViews) {
+            if ([bv isKindOfClass:[UIView class]]) TBNCApplyBadgeThemeImage(bv, th);
+        }
+        TBLogOnce([@"ncbv|" stringByAppendingString:bid], @"NC 小图标已换 %@（setBadgeViews）", bid);
+    } @catch (NSException *e) { }
+}
+
+static void tb_ncBadgeSetBadgedIconView(id self, SEL _cmd, id badgedIconView) {
+    if (o_ncBadgeSetBadgedIconView) o_ncBadgeSetBadgedIconView(self, _cmd, badgedIconView);
+    if (__builtin_expect(!gTBHasThemeFast, 1) || !badgedIconView) return;
+    if (![self isKindOfClass:[UIView class]]) return;
+    TB_RENDER_SCOPE();
+    @try {
+        NSString *bid = TBNCBidFromBadgedIconView(badgedIconView);
+        if (!bid.length) bid = TBNCBidFromView((UIView *)self);
+        if (!bid.length) bid = TBNCBidFromViewController((UIView *)self, NULL);
+        if (!bid.length) return;
+        UIImage *th = TBImageForBundle(bid);
+        if (!th) return;
+        TBNCApplyBadgeThemeImage((UIView *)self, th);
+        TBLogOnce([@"ncbiv|" stringByAppendingString:bid], @"NC 小图标已换 %@（setBadgedIconView）", bid);
+    } @catch (NSException *e) { }
+}
+
+static void tb_ncBadgeSetImage(id self, SEL _cmd, id img) {
+    if (__builtin_expect(!gTBHasThemeFast, 1)) {
+        if (o_ncBadgeSetImage) o_ncBadgeSetImage(self, _cmd, img);
+        return;
+    }
+    id applied = objc_getAssociatedObject(self, kTBNCBadgeThemeImgKey);
+    if (applied && img == applied) {
+        if (o_ncBadgeSetImage) o_ncBadgeSetImage(self, _cmd, img);
+        return;
+    }
+    TB_RENDER_SCOPE();
+    UIImage *th = nil;
+    @try {
+        NSString *bid = nil;
+        SEL bivSel = NSSelectorFromString(@"badgedIconView");
+        if ([self respondsToSelector:bivSel]) {
+            id biv = ((id (*)(id, SEL))objc_msgSend)(self, bivSel);
+            bid = TBNCBidFromBadgedIconView(biv);
+        }
+        if (!bid.length && [self isKindOfClass:[UIView class]]) bid = TBNCBidFromView((UIView *)self);
+        if (!bid.length && [self isKindOfClass:[UIView class]]) bid = TBNCBidFromViewController((UIView *)self, NULL);
+        if (bid.length) th = TBImageForBundle(bid);
+        if (th) {
+            objc_setAssociatedObject(self, kTBNCBadgeThemeImgKey, th, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            TBLogOnce([@"ncbsi|" stringByAppendingString:bid], @"NC 小图标已换 %@（Badge.setImage）", bid);
+        }
+    } @catch (NSException *e) { th = nil; }
+    if (o_ncBadgeSetImage) o_ncBadgeSetImage(self, _cmd, th ?: img);
+    if (th && [self isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)self;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        CGFloat w = CGRectGetWidth(iv.bounds);
+        if (w > 0 && iv.layer.cornerRadius <= 0) {
+            iv.layer.cornerRadius = w * 0.2237;
+            iv.layer.cornerCurve = kCACornerCurveContinuous;
+            iv.layer.masksToBounds = YES;
+        }
+    }
+}
+
+static void tb_ncsSetSubordinateIcon(id self, SEL _cmd, id icon) {
+    if (__builtin_expect(!gTBHasThemeFast, 1) || ![icon isKindOfClass:[UIImage class]]) {
+        if (o_ncsSetSubordinateIcon) o_ncsSetSubordinateIcon(self, _cmd, icon);
+        return;
+    }
+    TB_RENDER_SCOPE();
+    UIImage *th = nil;
+    @try {
+        NSString *bid = nil;
+        for (NSString *k in @[ @"notificationRequest", @"_notificationRequest", @"request", @"_request" ]) {
+            id rv = nil;
+            @try { rv = [self valueForKey:k]; } @catch (NSException *e) { rv = nil; }
+            bid = TBNCBidFromRequestLike(rv);
+            if (bid.length) break;
+        }
+        if (!bid.length && [self isKindOfClass:[UIView class]]) bid = TBNCBidFromView((UIView *)self);
+        if (!bid.length && [self isKindOfClass:[UIView class]]) bid = TBNCBidFromViewController((UIView *)self, NULL);
+        if (bid.length) th = TBImageForBundle(bid);
+        if (th) TBLogOnce([@"ncsub|" stringByAppendingString:bid], @"NC 小图标已换 %@（setSubordinateIcon）", bid);
+    } @catch (NSException *e) { th = nil; }
+    if (o_ncsSetSubordinateIcon) o_ncsSetSubordinateIcon(self, _cmd, th ?: icon);
+}
+
 static IMP TBHook(Class cls, NSString *selName, IMP repl, const char *tag) {
     if (!cls) { TBLog(@"· %s: 类不存在", tag); return NULL; }
     Method m = class_getInstanceMethod(cls, NSSelectorFromString(selName));
@@ -5657,6 +5800,20 @@ static void TBInstall(void) {
             Class reqCls = NSClassFromString(@"NCNotificationRequest");
             if (reqCls && TBHasMethod(reqCls, @"content"))
                 o_ncRequestContent = (id (*)(id, SEL))TBHook(reqCls, @"content", (IMP)tb_ncRequestContent, "NC request.content");
+            // 带头像通知右下角小徽标：仅挂事件驱动 setter（不挂 layoutSubviews，零布局轮询开销）
+            Class ncbCls = NSClassFromString(@"NCBadgedIconView");
+            if (ncbCls && TBHasMethod(ncbCls, @"setBadgeViews:"))
+                o_ncbSetBadgeViews = (void (*)(id, SEL, id))TBHook(ncbCls, @"setBadgeViews:", (IMP)tb_ncbSetBadgeViews, "NC NCBadgedIconView.setBadgeViews");
+            Class badgeCls = NSClassFromString(@"NCImageBrandingBadge");
+            if (badgeCls) {
+                if (TBHasMethod(badgeCls, @"setBadgedIconView:"))
+                    o_ncBadgeSetBadgedIconView = (void (*)(id, SEL, id))TBHook(badgeCls, @"setBadgedIconView:", (IMP)tb_ncBadgeSetBadgedIconView, "NC NCImageBrandingBadge.setBadgedIconView");
+                if (TBHasMethod(badgeCls, @"setImage:"))
+                    o_ncBadgeSetImage = (void (*)(id, SEL, id))TBHook(badgeCls, @"setImage:", (IMP)tb_ncBadgeSetImage, "NC NCImageBrandingBadge.setImage");
+            }
+            Class ncsCls = NSClassFromString(@"NCNotificationSeamlessContentView");
+            if (ncsCls && TBHasMethod(ncsCls, @"setSubordinateIcon:"))
+                o_ncsSetSubordinateIcon = (void (*)(id, SEL, id))TBHook(ncsCls, @"setSubordinateIcon:", (IMP)tb_ncsSetSubordinateIcon, "NC setSubordinateIcon");
         }
     }
 

@@ -64,7 +64,7 @@ def main():
  for path in packages:
   members=ar(path);control=tarfiles(members['control.tar.gz'])['control'].decode()
   fields=dict(line.split(': ',1) for line in control.splitlines() if ': ' in line)
-  assert fields['Version']=='1.59' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
+  assert fields['Version']=='1.60' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
   assert fields['Package']=='com.ning.themeboard'
   assert 'mobilesubstrate' in fields.get('Depends','')
   for rel in ('Conflicts','Replaces','Provides'):
