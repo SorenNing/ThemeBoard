@@ -5,7 +5,9 @@ static void TBSyncDiagFlag(void) {
     static BOOL springboard;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ springboard = [[NSProcessInfo processInfo].processName isEqualToString:@"SpringBoard"]; });
-    gTBDiagActive = springboard && [TBCurrentRenderState()->preferences[@"LogEnabled"] boolValue];
+    TBThemeRenderState *st = TBCurrentRenderState();
+    gTBLogActive = st->fastLogEnabled;
+    gTBDiagActive = springboard && st->fastLogEnabled;
 }
 static BOOL TBDiagEnabled(void) {
     return gTBDiagActive;

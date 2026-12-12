@@ -6,7 +6,10 @@
 @public
     NSDictionary *preferences;
     NSRecursiveLock *renderLock;
+    os_unfair_lock fitLock;
     NSUInteger generation;
+    BOOL fastEnabled, fastSafeMode, fastHasTheme, fastLogEnabled;
+    BOOL fastGlobalEffect, fastAnyFx;
     NSMutableDictionary *fitCache, *index, *bundleRes, *resourceCache;
     NSString *indexTheme, *bundleResTheme, *resourceTheme;
     NSCache *imageCache, *clockFaceCache;
@@ -37,6 +40,21 @@
         preferences = [values copy] ?: @{};
         generation = seq;
         renderLock = [[NSRecursiveLock alloc] init];
+        fitLock = OS_UNFAIR_LOCK_INIT;
+        id en = preferences[@"Enabled"];
+        fastEnabled = en ? [en boolValue] : YES;
+        id sm = preferences[@"SafeMode"];
+        fastSafeMode = sm ? [sm boolValue] : NO;
+        id th = preferences[@"ActiveTheme"];
+        fastHasTheme = [th isKindOfClass:[NSString class]] && [(NSString *)th length] > 0;
+        id lg = preferences[@"LogEnabled"];
+        fastLogEnabled = lg ? [lg boolValue] : NO;
+        id ge = preferences[@"GlobalIconEffect"];
+        fastGlobalEffect = ge ? [ge boolValue] : YES;
+        fastAnyFx = [preferences[@"UseThemeIconMask"] boolValue] ||
+                    [preferences[@"MaskCornerRadiusOn"] boolValue] ||
+                    [preferences[@"UseThemeIconOverlay"] boolValue] ||
+                    [preferences[@"UseThemeIconShadow"] boolValue];
         imageCache = [[NSCache alloc] init]; imageCache.countLimit = 600;
         clockFaceCache = [[NSCache alloc] init]; clockFaceCache.countLimit = 32;
         fitCache = [NSMutableDictionary dictionary];

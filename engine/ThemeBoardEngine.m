@@ -37,6 +37,11 @@ static NSLock *gLock;
 
 static NSUInteger gServe;
 
+static BOOL gTBHasBundleResources = NO;
+static BOOL gTBLayoutHookActive = NO;
+static BOOL gTBLogActive = NO;
+static void TBSyncFastFlags(void);
+
 #import "TBRenderState.h"
 
 #pragma mark - 日志
@@ -114,15 +119,13 @@ static void TBTrimLog(const char *path) {
 }
 
 static void TBLog(NSString *fmt, ...) {
+    if (__builtin_expect(!gTBLogActive, 1)) return;
     va_list ap; va_start(ap, fmt);
     NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     NSString *msg = [NSString stringWithFormat:@"[%@] %@", TBProcName(), body];
     NSLog(@"[ThemeBoard] %@", msg);
 
-    // 文件日志只在用户打开「写日志」时落盘；系统控制台始终保留诊断输出。
-    id enabled = TBPref(@"LogEnabled");
-    if (![enabled boolValue]) return;
     static int sPerProcLines = 0;
     if (sPerProcLines >= 2000) return;
     sPerProcLines++;
@@ -145,6 +148,7 @@ static void TBLog(NSString *fmt, ...) {
 
 /// 同一 key 只记一次（启动时上百个图标会把日志配额吃光，导致后面的事件记不上）
 static void TBLogOnce(NSString *key, NSString *fmt, ...) {
+    if (__builtin_expect(!gTBLogActive, 1)) return;
     static NSMutableSet *seen = nil;
     static NSLock *lock = nil;
     static dispatch_once_t once;
@@ -163,20 +167,29 @@ static void TBLogOnce(NSString *key, NSString *fmt, ...) {
 
 #import "TBLiveIconDiagnostics.h"
 
+static void TBSyncFastFlags(void) {
+    TBSyncDiagFlag();
+    TBThemeRenderState *st = TBCurrentRenderState();
+    BOOL active = st->fastEnabled && !st->fastSafeMode;
+    gTBLayoutHookActive = active && (st->fastHasTheme || (st->fastGlobalEffect && st->fastAnyFx));
+    BOOL badgeOn = [st->preferences[@"UseThemeBadge"] boolValue] ||
+                   ([st->preferences[@"CustomBadgePath"] isKindOfClass:[NSString class]] &&
+                    [(NSString *)st->preferences[@"CustomBadgePath"] length] > 0);
+    gTBHasBundleResources = active && (st->fastHasTheme || badgeOn);
+}
+
 #pragma mark - 设置 / 索引
 
 static id TBPref(NSString *key) {
     // Rendering reads only the published generation (or an explicit candidate).
     // Disk preferences may already describe the next theme while it is prepared.
-    TB_RENDER_SCOPE();
     return TBCurrentRenderState()->preferences[key];
 }
 static BOOL TBSafeMode(void) {
-    id v = TBPref(@"SafeMode");
-    return v ? [v boolValue] : NO;
+    return TBCurrentRenderState()->fastSafeMode;
 }
 
-static BOOL TBEnabled(void) { id v = TBPref(kEnabled); return v ? [v boolValue] : YES; }
+static BOOL TBEnabled(void) { return TBCurrentRenderState()->fastEnabled; }
 /// 桌面相关位置不再使用分项偏好，由引擎总开关和安全模式控制。
 static BOOL TBApplyIconForDesktop(void) {
     return YES;   // ★ 1.45：生效范围 UI 已删除 → 恒开（不再读 ApplyDock/Folder/Switcher）
@@ -1468,22 +1481,20 @@ static UIImage *TBFitCached(UIImage *img, TBInfo info, NSString *bid) {
     TB_RENDER_SCOPE();
     if (!img) return nil;
     if (!bid.length) return TBFitImage(img, info);
-    // 键里带主题名：换主题瞬间，同 bid 同尺寸的旧键不能命中旧主题的成品图
-    // （bid 变体除外：TBImageForBundle 的图本来就该按 bid 查，不随主题键失效会重复渲染；
-    //   这里统一带上主题最安全 —— 60x60 这类同尺寸键在换主题后必须重画。）
+    TBThemeRenderState *st = TBCurrentRenderState();
     NSString *k = [NSString stringWithFormat:@"%@|%@|%.0fx%.0f|%.1f", TBActiveTheme() ?: @"",
                    bid, info.size.width, info.size.height, info.scale];
-    {
-        TB_RENDER_CACHE_LOCK();
-        if (!gFitCache) gFitCache = [NSMutableDictionary dictionary];
-        UIImage *c = gFitCache[k];
-        if (c) return c;
-    }
+    os_unfair_lock_lock(&st->fitLock);
+    if (!st->fitCache) st->fitCache = [NSMutableDictionary dictionary];
+    UIImage *c = st->fitCache[k];
+    os_unfair_lock_unlock(&st->fitLock);
+    if (c) return c;
     UIImage *out = TBFitImage(img, info);
     if (out) {
-        TB_RENDER_CACHE_LOCK();
-        if (!gFitCache) gFitCache = [NSMutableDictionary dictionary];
-        gFitCache[k] = out;
+        os_unfair_lock_lock(&st->fitLock);
+        if (!st->fitCache) st->fitCache = [NSMutableDictionary dictionary];
+        st->fitCache[k] = out;
+        os_unfair_lock_unlock(&st->fitLock);
     }
     return out;
 }
@@ -1960,7 +1971,8 @@ static FnISGenerateImage o_isGenerateImage;
 ///     成品按「主题+bid+尺寸」缓存，保证尺寸正确、不重复计算、不返回 1024 大图
 static UIImage *TBServeReadSide(id cache, id icon) {
     TB_RENDER_SCOPE();
-    if (!TBEnabled() || TBSafeMode() || !TBApplyIconForDesktop()) return nil;
+    TBThemeRenderState *st = TBCurrentRenderState();
+    if (!st->fastEnabled || st->fastSafeMode || !st->fastHasTheme) return nil;
     @try {
         NSString *bid = TBBIDFromIcon(icon);
         if (!bid.length || [bid isEqualToString:@"com.apple.mobilecal"] ||
@@ -2796,8 +2808,8 @@ static __weak UIView *gLastClockView;   // 最近一次看到的时钟视图
 
 static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
     if (o_iconViewLayout) o_iconViewLayout(self, _cmd);
+    if (__builtin_expect(!gTBLayoutHookActive, 1)) return;
     TB_RENDER_SCOPE();
-    if (!TBApplyIconForDesktop() || TBSafeMode() || !TBEnabled()) return;
 
     // ★ 0.18.20（换路·第一步）：优先用系统自带的「覆盖图」入口 —— 装上就生效、优先级最高，
     //   不再靠事后改 CALayer.contents。方法不存在时退回原来的做法。
@@ -2805,11 +2817,10 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
         TBThemeRenderState *state = TBCurrentRenderState();
         SEL iconSel = NSSelectorFromString(@"icon");
         id icon = [self respondsToSelector:iconSel] ? ((id (*)(id, SEL))objc_msgSend)(self, iconSel) : nil;
-        NSValue *iconPtr = icon ? [NSValue valueWithPointer:(__bridge const void *)icon] : nil;
         NSNumber *doneGen = objc_getAssociatedObject(self, &kTBLayoutDoneGenKey);
-        NSValue *doneIcon = objc_getAssociatedObject(self, &kTBLayoutDoneIconKey);
+        id doneIcon = objc_getAssociatedObject(self, &kTBLayoutDoneIconKey);
         if (doneGen && doneGen.unsignedLongLongValue == (unsigned long long)state->generation &&
-            ((!iconPtr && !doneIcon) || (iconPtr && doneIcon && [doneIcon isEqual:iconPtr]))) {
+            doneIcon == icon) {
             if (state->shadowParamsChecked && state->shadowOn && !objc_getAssociatedObject(self, &kTBLayerShadowKey)) {
                 TBApplyIconLayerShadow(self, nil);
             }
@@ -2825,16 +2836,16 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
         UIImage *img = TBThemedForIconObject(icon);
         if (img && icon && supportsOverride) {
             objc_setAssociatedObject(self, &kTBLayoutDoneGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, icon, OBJC_ASSOCIATION_ASSIGN);
             if (objc_getAssociatedObject(self, &kTBOverrideImageKey) == img &&
-                [objc_getAssociatedObject(self, &kTBOverrideIconKey) isEqual:iconPtr]) {
+                objc_getAssociatedObject(self, &kTBOverrideIconKey) == icon) {
                 return;
             }
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             ((void (*)(id, SEL, id))objc_msgSend)(self, sSet, img);
             objc_setAssociatedObject(self, &kTBOverrideImageKey, img, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, &kTBOverrideIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBOverrideIconKey, icon, OBJC_ASSOCIATION_ASSIGN);
             SEL sApp = NSSelectorFromString(@"setOverrideIconImageAppearance:");
             if ([self respondsToSelector:sApp]) {
                 id light = ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"SBHIconImageAppearance"),
@@ -2853,7 +2864,7 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
         }
         if (supportsOverride) {
             objc_setAssociatedObject(self, &kTBLayoutDoneGenKey, @(state->generation), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, iconPtr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(self, &kTBLayoutDoneIconKey, icon, OBJC_ASSOCIATION_ASSIGN);
             BOOL shadowOn = NO;
             TBShadowLayerParams(&shadowOn, NULL);
             if (shadowOn || ((UIView *)self).layer.shadowOpacity > 0.0f) {
@@ -3886,7 +3897,7 @@ static UIImage *tb_appIconImageForBIDScale(id self, SEL _cmd, id identifier, int
 }
 
 static UIImage *tb_imageNamed(id self, SEL _cmd, NSString *name) {
-    if (!TBIsThemedResourceName(name)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(name)) {
         return o_imageNamed ? o_imageNamed(self, _cmd, name) : nil;
     }
     TB_RENDER_SCOPE();
@@ -3905,7 +3916,7 @@ static UIImage *tb_imageNamed(id self, SEL _cmd, NSString *name) {
 /// +[UIImage imageNamed:inBundle:]、+[UIImage imageNamed:inBundle:compatibleWithTraitCollection:]
 /// SpringBoard 的时钟视图有时走这两个变体，只挂 imageNamed: 拦不到
 static UIImage *tb_imageNamedInBundle(id self, SEL _cmd, NSString *name, NSBundle *bundle) {
-    if (!TBIsThemedResourceName(name)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(name)) {
         return o_imageNamedInBundle ? o_imageNamedInBundle(self, _cmd, name, bundle) : nil;
     }
     TB_RENDER_SCOPE();
@@ -3922,7 +3933,7 @@ static UIImage *tb_imageNamedInBundle(id self, SEL _cmd, NSString *name, NSBundl
 }
 
 static UIImage *tb_imageNamedInBundleTrait(id self, SEL _cmd, NSString *name, NSBundle *bundle, id trait) {
-    if (!TBIsThemedResourceName(name)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(name)) {
         return o_imageNamedInBundleTrait ? o_imageNamedInBundleTrait(self, _cmd, name, bundle, trait) : nil;
     }
     TB_RENDER_SCOPE();
@@ -3978,7 +3989,7 @@ static BOOL TBIsThemedResourceName(NSString *name) {
 static BOOL TBIsThemedResourceName(NSString *name);
 
 static UIImage *tb_imageWithFile(id self, SEL _cmd, NSString *path) {
-    if (!TBIsThemedResourceName(path.lastPathComponent)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(path.lastPathComponent)) {
         return o_imageWithFile ? o_imageWithFile(self, _cmd, path) : nil;
     }
     TB_RENDER_SCOPE();
@@ -4014,7 +4025,7 @@ static NSString *TBResourcePathNamed(NSString *name, NSString *ext) {
 }
 
 static NSString *tb_pathForRes(id self, SEL _cmd, NSString *name, NSString *ext) {
-    if (!TBIsThemedResourceName(name)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(name)) {
         return o_pathForRes ? o_pathForRes(self, _cmd, name, ext) : nil;
     }
     TB_RENDER_SCOPE();
@@ -4026,7 +4037,7 @@ static NSString *tb_pathForRes(id self, SEL _cmd, NSString *name, NSString *ext)
 }
 
 static NSString *tb_pathForResDir(id self, SEL _cmd, NSString *name, NSString *ext, NSString *subdir) {
-    if (!TBIsThemedResourceName(name)) {
+    if (__builtin_expect(!gTBHasBundleResources, 1) || !TBIsThemedResourceName(name)) {
         return o_pathForResDir ? o_pathForResDir(self, _cmd, name, ext, subdir) : nil;
     }
     TB_RENDER_SCOPE();
@@ -5371,7 +5382,7 @@ static void TBRunReload(NSUInteger mySeq, NSString *why) {
     if (!springboard) {
         TBDiagEmit(@"publish.before", nil, NULL, nil, nil, @"before publish");
         TBPublishRenderState(candidate);
-        TBSyncDiagFlag();
+        TBSyncFastFlags();
         TBDiagEmit(@"publish.after", nil, NULL, nil, nil, @"after publish");
         TBRefreshVisibleTablesLight(why);
         return;
@@ -5426,7 +5437,7 @@ static void TBRunReload(NSUInteger mySeq, NSString *why) {
         [CATransaction setDisableActions:YES];
         TBDiagEmit(@"publish.before", nil, NULL, nil, nil, @"before publish");
         TBPublishRenderState(candidate);
-        TBSyncDiagFlag();
+        TBSyncFastFlags();
         TBDiagEmit(@"publish.after", nil, NULL, nil, nil, @"after publish");
         TBCrossfadeRestoreAll();
         if (gBadgeApplied) TBBadgeRestoreAll(@"主题切换");
@@ -5488,7 +5499,7 @@ static void TBMain(void) {
                  [pname rangeOfString:@"iconservicesagent"].location != NSNotFound;
     gLock = [[NSLock alloc] init];
     (void)TBCommittedState();
-    TBSyncDiagFlag();
+    TBSyncFastFlags();
     if ([pname isEqualToString:@"SpringBoard"] &&
         notify_register_check("com.ning.themeboard.apply.completed", &gApplyReplyToken) != NOTIFY_STATUS_OK)
         gApplyReplyToken = NOTIFY_TOKEN_INVALID;
@@ -5518,13 +5529,14 @@ static void TBMain(void) {
     // 延迟重试：IconServices / ShareSheet 等框架是懒加载的，
     // 构造器执行时可能还没载入，导致对应 hook 一辈子装不上。
     if (gIsPrimary) {
-        for (int i = 1; i <= 10; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 1.0 * NSEC_PER_SEC)),
+        for (int i = 0; i < 2; i++) {
+            double delaySec = (i == 0) ? 1.5 : 4.5;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 TBInstall();
             });
         }
-    } else {
+    } else if (TBCurrentRenderState()->fastHasTheme) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             TBInstall();
