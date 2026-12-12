@@ -7,10 +7,8 @@
 		<key>Executables</key>
 		<array>
 			<string>SpringBoard</string>
-			<string>usernotificationsd</string>
 			<string>Spotlight</string>
 			<string>ShareUI</string>
-			<string>sharingd</string>
 			<string>AppPredictionWidget</string>
 		</array>
 	</dict>

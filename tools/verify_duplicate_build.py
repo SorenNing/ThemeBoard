@@ -64,7 +64,7 @@ def main():
  for path in packages:
   members=ar(path);control=tarfiles(members['control.tar.gz'])['control'].decode()
   fields=dict(line.split(': ',1) for line in control.splitlines() if ': ' in line)
-  assert fields['Version']=='1.56' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
+  assert fields['Version']=='1.57' and fields['Architecture'] in ('iphoneos-arm64','iphoneos-arm64e')
   assert fields['Package']=='com.ning.themeboard'
   assert 'mobilesubstrate' in fields.get('Depends','')
   for rel in ('Conflicts','Replaces','Provides'):
@@ -85,18 +85,18 @@ def main():
   assert files[app+'Engine/ThemeBoardEngine.dylib']==files[dyn+'ThemeBoardEngine.dylib']
   assert files[app+'Engine/ThemeBoardEngine.plist']==files[dyn+'ThemeBoardEngine.plist']
   info=plistlib.loads(files[app+'Info.plist'])
-  assert info['CFBundleShortVersionString']=='1.56' and info['CFBundleIdentifier']=='com.ning.themeboard'
+  assert info['CFBundleShortVersionString']=='1.57' and info['CFBundleIdentifier']=='com.ning.themeboard'
   assert info['MinimumOSVersion']=='15.0'
   ent=programs[app+'ThemeBoard']['entitlements']
   for key in ['platform-application','com.apple.private.security.storage.MobileDocuments','com.apple.private.security.storage.AppDataContainers','com.apple.private.skip-library-validation']:
    assert ent.get(key) is True,key
-  assert files[app+'Engine/version.txt'].strip()==b'1.56'
+  assert files[app+'Engine/version.txt'].strip()==b'1.57'
   assert b'DarkIconBackground' not in files[app+'ThemeBoard']
   for forbidden_ui in (b'buildDock', b'tb_dockPan:', b'tb_animatePillFromTab:'):
    assert forbidden_ui not in files[app+'ThemeBoard'], forbidden_ui
   for name,b in files.items():
    if name.endswith('ThemeBoardEngine.plist'):
-    assert b'Preferences' not in b and b'com.apple.UIKit' not in b
+    assert b'Preferences' not in b and b'com.apple.UIKit' not in b and b'usernotificationsd' not in b and b'sharingd' not in b
    if name.endswith('ThemeBoardEngine.dylib'):
     assert b'DarkIconBackground' not in b and b'TBDarkAppearanceProbe' not in b
     for forbidden in (b'TBPSThemedImage', b'TBSettingsISBundleID', b'TBRefreshSettingsIconsBatch', b'TBApplyIconToCellByTitle', b'tb_setupIconWithBundle'):
@@ -111,7 +111,7 @@ def main():
   else:
    row={'name':path.name,'bytes':path.stat().st_size,'sha256':digest(path.read_bytes()),'fields':fields,'payload_files':len(files),'machos':programs}
   rows.append(row)
- result={'passed':True,'version':'1.56','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'unified_single_package':True,'note':'1.50-compatible var/jb layout; unified App+Engine single package; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
+ result={'passed':True,'version':'1.57','source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT).decode().strip(),'packages':rows,'embedded_engine_equal':True,'unified_single_package':True,'note':'1.50-compatible var/jb layout; unified App+Engine single package; App arm64, separately compiled arm64 and real arm64e engines; no device/runtime validation'}
  dest.parent.mkdir(parents=True,exist_ok=True);dest.write_text(json.dumps(result,ensure_ascii=False,indent=2))
  print(json.dumps({'passed':True,'packages':[{k:p[k] for k in ['name','bytes','sha256']} for p in rows]},ensure_ascii=False))
 if __name__=='__main__':main()

@@ -1592,21 +1592,35 @@ static BOOL TBBIDLooksUsable(NSString *s) {
     return [s rangeOfString:@"."].location != NSNotFound;
 }
 
+static char kTBIconBIDKey;
 static NSString *TBBIDFromIcon(id icon) {
     if (!icon) return nil;
-    static NSArray *paths = nil;
-    if (!paths) paths = @[@"applicationBundleID", @"bundleIdentifier",
-                          @"applicationBundleIdentifier", @"leafIdentifier"];
+    id cached = objc_getAssociatedObject(icon, &kTBIconBIDKey);
+    if (cached) return (cached == (id)[NSNull null]) ? nil : (NSString *)cached;
+    static SEL sSels[4];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sSels[0] = sel_registerName("applicationBundleID");
+        sSels[1] = sel_registerName("bundleIdentifier");
+        sSels[2] = sel_registerName("applicationBundleIdentifier");
+        sSels[3] = sel_registerName("leafIdentifier");
+    });
     NSString *fallback = nil;
-    for (NSString *k in paths) {
+    for (int i = 0; i < 4; i++) {
+        SEL sel = sSels[i];
+        if (![icon respondsToSelector:sel]) continue;
         @try {
-            if (![icon respondsToSelector:NSSelectorFromString(k)]) continue;
-            id v = [icon valueForKey:k];
+            id v = ((id (*)(id, SEL))objc_msgSend)(icon, sel);
             if (![v isKindOfClass:[NSString class]] || ![(NSString *)v length]) continue;
-            if (TBBIDLooksUsable(v)) return v;
+            if (TBBIDLooksUsable(v)) {
+                objc_setAssociatedObject(icon, &kTBIconBIDKey, [v copy], OBJC_ASSOCIATION_COPY_NONATOMIC);
+                return v;
+            }
             if (!fallback) fallback = v;
         } @catch (NSException *e) {}
     }
+    objc_setAssociatedObject(icon, &kTBIconBIDKey, fallback ? (id)[fallback copy] : [NSNull null],
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
     return fallback;
 }
 
@@ -1907,11 +1921,15 @@ static IMP TBHookClass(Class cls, NSString *selName, IMP repl, const char *tag) 
     return orig;
 }
 
+static char kTBCacheRememberedKey;
 static void TBRemember(id cache) {
-    if (!cache) return;
+    if (!cache || objc_getAssociatedObject(cache, &kTBCacheRememberedKey)) return;
     [gLock lock];
-    if (!gCaches) gCaches = [NSHashTable weakObjectsHashTable];
-    [gCaches addObject:cache];
+    if (!objc_getAssociatedObject(cache, &kTBCacheRememberedKey)) {
+        if (!gCaches) gCaches = [NSHashTable weakObjectsHashTable];
+        [gCaches addObject:cache];
+        objc_setAssociatedObject(cache, &kTBCacheRememberedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     [gLock unlock];
 }
 
@@ -2369,6 +2387,7 @@ static char kTBOverrideImageKey;
 static char kTBOverrideIconKey;
 static char kTBLayoutDoneGenKey;
 static char kTBLayoutDoneIconKey;
+static char kTBSeenViewKey;
 static char kTBCrossfadeProxyKey;
 static char kTBCrossfadeOwnerKey;
 static int gHealDepth = 0;
@@ -2791,13 +2810,16 @@ static void tb_iconViewLayoutSubviews(id self, SEL _cmd) {
         NSValue *doneIcon = objc_getAssociatedObject(self, &kTBLayoutDoneIconKey);
         if (doneGen && doneGen.unsignedLongLongValue == (unsigned long long)state->generation &&
             ((!iconPtr && !doneIcon) || (iconPtr && doneIcon && [doneIcon isEqual:iconPtr]))) {
-            if (state->shadowParamsChecked && state->shadowOn) {
+            if (state->shadowParamsChecked && state->shadowOn && !objc_getAssociatedObject(self, &kTBLayerShadowKey)) {
                 TBApplyIconLayerShadow(self, nil);
             }
             return;
         }
-        if (!gSeenIconViews) gSeenIconViews = [NSHashTable weakObjectsHashTable];
-        [gSeenIconViews addObject:self];
+        if (!objc_getAssociatedObject(self, &kTBSeenViewKey)) {
+            if (!gSeenIconViews) gSeenIconViews = [NSHashTable weakObjectsHashTable];
+            [gSeenIconViews addObject:self];
+            objc_setAssociatedObject(self, &kTBSeenViewKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         SEL sSet = NSSelectorFromString(@"setOverrideImage:");
         BOOL supportsOverride = [self respondsToSelector:sSet];
         UIImage *img = TBThemedForIconObject(icon);
@@ -4921,11 +4943,8 @@ static void TBInstall(void) {
     //   它和 0.16.9 里那套 TBInstallClockContentsHooks（带 gDoneClock 保护、走 TBClassDeclaring）重复，
     //   而且是无保护重挂 → 会造成 orig 槽自我覆盖 / 自我递归。现在只保留 0.16.9 原有那套（时钟行为回到 0.16.9）。
 
-    // 角标底板替换：从视图层换图（SBIconBadgeView / _SBIconBadgeView）。
-    // ★ 0.15.51 拷问修复：这个块原来被嵌进了上面 clockView 的 if 里（0.15.49 少一个闭括号），
-    //   桌面上没有时钟图标视图时整个角标 hook 都装不上（替换/还原全失效，表现即 0.15.49 的
-    //   「角标赖着不走 / 变不回来」）。现在独立成块，clockView 有没有都装。
-    if (!gDoneBadge) {
+    // 角标底板替换：从视图层换图（SBIconBadgeView / _SBIconBadgeView），仅 SpringBoard 安装。
+    if (isSpringBoard && !gDoneBadge) {
         gDoneBadge = YES;
         for (NSString *clsName in @[@"SBIconBadgeView", @"_SBIconBadgeView", @"SBHIconBadgeView"]) {
             Class bc = NSClassFromString(clsName);
@@ -5055,27 +5074,7 @@ static void TBInstall(void) {
         o_iconViewLayout = (LayoutFn)TBHook(iconViewCls2, @"layoutSubviews",
                                             (IMP)tb_iconViewLayoutSubviews, "SBIconView.layout");
     }
-    // ★ 1.33：通知中心数据层（类不存在就跳过）
-    {
-        static BOOL gDoneNC = NO;
-        if (!gDoneNC) {
-            gDoneNC = YES;
-            Class ncc = NSClassFromString(@"NCNotificationContent");
-            if (ncc) {
-                Class rc = NSClassFromString(@"NCNotificationIconRecipe");
-                if (rc && class_getInstanceMethod(rc, NSSelectorFromString(@"image")))
-                    o_ncRecipeImage = (id (*)(id, SEL))TBHook(rc, @"image", (IMP)tb_ncRecipeImage, "NC recipe.image");
-                else if (rc && class_getInstanceMethod(rc, NSSelectorFromString(@"_image")))
-                    o_ncRecipeImage = (id (*)(id, SEL))TBHook(rc, @"_image", (IMP)tb_ncRecipeImage, "NC recipe._image");
-            }
-            if (ncc && TBHasMethod(ncc, @"icons"))
-                o_ncIcons = (id (*)(id, SEL))TBHook(ncc, @"icons", (IMP)tb_ncIcons, "NC 图标(数据层)");
-            Class reqCls = NSClassFromString(@"NCNotificationRequest");
-            if (reqCls && TBHasMethod(reqCls, @"content"))
-                o_ncRequestContent = (id (*)(id, SEL))TBHook(reqCls, @"content", (IMP)tb_ncRequestContent, "NC request.content");
-            // 通知中心视图层 layoutSubviews 钩子在 iOS 17.x 无效且消耗 SpringBoard 布局性能，不再挂接。
-        }
-    }
+    // 通知中心：iOS 17.x 上无效果且消耗性能，不再挂接任何 NC* 钩子。
 
     // SBIconView -_setIcon:animated:（若存在则用；17.2 上通常不存在）
     Class iconViewCls = NSClassFromString(@"SBIconView");
@@ -5372,6 +5371,7 @@ static void TBRunReload(NSUInteger mySeq, NSString *why) {
     if (!springboard) {
         TBDiagEmit(@"publish.before", nil, NULL, nil, nil, @"before publish");
         TBPublishRenderState(candidate);
+        TBSyncDiagFlag();
         TBDiagEmit(@"publish.after", nil, NULL, nil, nil, @"after publish");
         TBRefreshVisibleTablesLight(why);
         return;
@@ -5426,6 +5426,7 @@ static void TBRunReload(NSUInteger mySeq, NSString *why) {
         [CATransaction setDisableActions:YES];
         TBDiagEmit(@"publish.before", nil, NULL, nil, nil, @"before publish");
         TBPublishRenderState(candidate);
+        TBSyncDiagFlag();
         TBDiagEmit(@"publish.after", nil, NULL, nil, nil, @"after publish");
         TBCrossfadeRestoreAll();
         if (gBadgeApplied) TBBadgeRestoreAll(@"主题切换");
@@ -5487,6 +5488,7 @@ static void TBMain(void) {
                  [pname rangeOfString:@"iconservicesagent"].location != NSNotFound;
     gLock = [[NSLock alloc] init];
     (void)TBCommittedState();
+    TBSyncDiagFlag();
     if ([pname isEqualToString:@"SpringBoard"] &&
         notify_register_check("com.ning.themeboard.apply.completed", &gApplyReplyToken) != NOTIFY_STATUS_OK)
         gApplyReplyToken = NOTIFY_TOKEN_INVALID;
@@ -5495,9 +5497,11 @@ static void TBMain(void) {
         TBLog(@"主题=%@ 开关=%@", TBActiveTheme() ?: @"(无)", TBEnabled() ? @"开" : @"关");
     }
     TBInstall();
-    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, TBHandleRespring,
-                                    (__bridge CFStringRef)kRespring, NULL,
-                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    if (gIsPrimary) {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, TBHandleRespring,
+                                        (__bridge CFStringRef)kRespring, NULL,
+                                        CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
 
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, TBReload,
                                     (__bridge CFStringRef)kNotify, NULL,

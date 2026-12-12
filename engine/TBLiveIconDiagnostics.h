@@ -1,10 +1,14 @@
 // Private live-icon diagnostics. Existing LogEnabled controls all work here.
 // Never writes images, changes rendering, or installs additional hooks.
-static BOOL TBDiagEnabled(void) {
+static BOOL gTBDiagActive = NO;
+static void TBSyncDiagFlag(void) {
     static BOOL springboard;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ springboard = [[NSProcessInfo processInfo].processName isEqualToString:@"SpringBoard"]; });
-    return springboard && [TBCurrentRenderState()->preferences[@"LogEnabled"] boolValue];
+    gTBDiagActive = springboard && [TBCurrentRenderState()->preferences[@"LogEnabled"] boolValue];
+}
+static BOOL TBDiagEnabled(void) {
+    return gTBDiagActive;
 }
 static BOOL TBDiagDynamicBID(NSString *bid) {
     return [bid isEqualToString:@"com.apple.mobilecal"] ||
@@ -52,7 +56,7 @@ static NSString *TBDiagImage(id object) {
 }
 static void TBDiagEmit(NSString *stage, id receiver, SEL selector,
                        id source, id result, NSString *detail) {
-    if (!TBDiagEnabled()) return;
+    if (__builtin_expect(!gTBDiagActive, 1)) return;
     TBThemeRenderState *scoped = TBCurrentRenderState();
     TBThemeRenderState *committed = TBCommittedState();
     NSString *cls = receiver ? NSStringFromClass([receiver class]) : @"-";
@@ -67,7 +71,7 @@ static void TBDiagEmit(NSString *stage, id receiver, SEL selector,
         TBDiagImage(source), TBDiagImage(result));
 }
 static void TBDiagResource(id receiver, SEL selector, NSString *name, id image, NSString *detail) {
-    if (!TBDiagEnabled() ||
+    if (__builtin_expect(!gTBDiagActive, 1) ||
         !([name hasPrefix:@"ClockIconBackground"] || [name hasPrefix:@"CalendarIcon"])) return;
     TBDiagEmit(@"resource.redirect", receiver, selector, image, nil,
               [NSString stringWithFormat:@"%@ => %@", name, detail ?: @"-"]);
