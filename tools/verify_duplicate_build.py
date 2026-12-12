@@ -96,7 +96,7 @@ def main():
    assert forbidden_ui not in files[app+'ThemeBoard'], forbidden_ui
   for name,b in files.items():
    if name.endswith('ThemeBoardEngine.plist'):
-    assert b'Preferences' not in b and b'com.apple.UIKit' not in b and b'usernotificationsd' not in b and b'sharingd' not in b
+    assert b'Preferences' not in b and b'com.apple.UIKit' not in b and b'sharingd' not in b
    if name.endswith('ThemeBoardEngine.dylib'):
     assert b'DarkIconBackground' not in b and b'TBDarkAppearanceProbe' not in b
     for forbidden in (b'TBPSThemedImage', b'TBSettingsISBundleID', b'TBRefreshSettingsIconsBatch', b'TBApplyIconToCellByTitle', b'tb_setupIconWithBundle'):

@@ -5085,7 +5085,26 @@ static void TBInstall(void) {
         o_iconViewLayout = (LayoutFn)TBHook(iconViewCls2, @"layoutSubviews",
                                             (IMP)tb_iconViewLayoutSubviews, "SBIconView.layout");
     }
-    // 通知中心：iOS 17.x 上无效果且消耗性能，不再挂接任何 NC* 钩子。
+    // 通知中心数据层（恢复 1.56 通知中心图标，仅数据层，不挂视图层 layoutSubviews）
+    {
+        static BOOL gDoneNC = NO;
+        if (!gDoneNC) {
+            gDoneNC = YES;
+            Class ncc = NSClassFromString(@"NCNotificationContent");
+            if (ncc) {
+                Class rc = NSClassFromString(@"NCNotificationIconRecipe");
+                if (rc && class_getInstanceMethod(rc, NSSelectorFromString(@"image")))
+                    o_ncRecipeImage = (id (*)(id, SEL))TBHook(rc, @"image", (IMP)tb_ncRecipeImage, "NC recipe.image");
+                else if (rc && class_getInstanceMethod(rc, NSSelectorFromString(@"_image")))
+                    o_ncRecipeImage = (id (*)(id, SEL))TBHook(rc, @"_image", (IMP)tb_ncRecipeImage, "NC recipe._image");
+            }
+            if (ncc && TBHasMethod(ncc, @"icons"))
+                o_ncIcons = (id (*)(id, SEL))TBHook(ncc, @"icons", (IMP)tb_ncIcons, "NC 图标(数据层)");
+            Class reqCls = NSClassFromString(@"NCNotificationRequest");
+            if (reqCls && TBHasMethod(reqCls, @"content"))
+                o_ncRequestContent = (id (*)(id, SEL))TBHook(reqCls, @"content", (IMP)tb_ncRequestContent, "NC request.content");
+        }
+    }
 
     // SBIconView -_setIcon:animated:（若存在则用；17.2 上通常不存在）
     Class iconViewCls = NSClassFromString(@"SBIconView");
