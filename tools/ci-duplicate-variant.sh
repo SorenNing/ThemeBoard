@@ -85,6 +85,14 @@ if [ -d demo-themes ]; then
   mkdir -p "$STAGE/var/jb/Library/Themes"
   cp -R demo-themes/*.theme "$STAGE/var/jb/Library/Themes/" 2>/dev/null || true
 fi
+if [ -f app/Resources/Icon-sileo.png ]; then
+  mkdir -p "$STAGE/var/jb/usr/share/icons"
+  cp app/Resources/Icon-sileo.png "$STAGE/var/jb/usr/share/icons/com.ning.themeboard.png"
+fi
+if [ -f app/Resources/Icon-sileo.png ]; then
+  mkdir -p "$STAGE/var/jb/usr/share/icons"
+  cp app/Resources/Icon-sileo.png "$STAGE/var/jb/usr/share/icons/com.ning.themeboard.png"
+fi
 if [ "$ENGINE_BUILT" = "1" ]; then
   mkdir -p "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries"
   cp "$OUT/engine/ThemeBoardEngine.dylib" "$STAGE/var/jb/Library/MobileSubstrate/DynamicLibraries/"
